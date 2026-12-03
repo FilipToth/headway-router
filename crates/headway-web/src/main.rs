@@ -186,8 +186,6 @@ struct Routing {
     colours: Vec<String>,
     /// The journey drawn bold over the faded map.
     trace: String,
-    /// A distance beside every stretch of track, for the debug toggle.
-    tags: String,
 }
 
 /// What the map is for at the moment.
@@ -258,7 +256,6 @@ fn routing(
     let journey = &pick.journey;
     let mut rows = Vec::new();
     let mut colours = Vec::new();
-    let (mut hops, mut texts) = (Vec::new(), Vec::new());
     for (i, leg) in journey.legs.iter().enumerate() {
         let line = net.line(leg.line);
         colours.push(line.colour.clone());
@@ -281,12 +278,6 @@ fn routing(
                 },
             });
         }
-        // Measured stretch by stretch rather than split out of the leg,
-        // because each label states its own track.
-        for hop in leg.segments(net) {
-            texts.push(km_text(measure.length(&hop)));
-            hops.push(hop);
-        }
     }
     Routing {
         label: pick.merit.label(net),
@@ -297,7 +288,6 @@ fn routing(
         seconds: journey.seconds,
         colours,
         trace: trace(net, journey),
-        tags: tag(&hops, &texts),
     }
 }
 
@@ -1359,13 +1349,41 @@ fn App() -> impl IntoView {
         })
     });
 
+    // A distance beside every section of track between two stations, which is
+    // what the scale panel's checkbox offers in so many words.
+    //
+    // Built from the map and the profile and nothing else. It used to be cut
+    // from the planned route, which meant the checkbox did nothing at all
+    // until two stations had been picked, and then labelled only the way
+    // between them. Reading a profile off the map is the opposite job: it is
+    // the sections you have *not* thought about that tell you whether the
+    // scale is right.
+    let labels = Memo::new(move |_| -> String {
+        if !debug.get() || mode.get() == Mode::World {
+            return String::new();
+        }
+        let measure = scale.get();
+        doc.with(|held| {
+            let Some(held) = held.as_ref() else {
+                return String::new();
+            };
+            let mut hops = Vec::with_capacity(held.net.edges.len());
+            let mut texts = Vec::with_capacity(held.net.edges.len());
+            for edge in &held.net.edges {
+                texts.push(km_text(measure.length(&edge.polyline)));
+                hops.push(edge.polyline.clone());
+            }
+            tag(&hops, &texts)
+        })
+    });
+
     // The debug overlay, which the plan has already drawn: shown or not.
     // What the debug toggle writes on the map, which is a different number in
     // each mode: how long a section of track is, or how long a station is from
     // the one in focus.
     let tags = move || match (debug.get(), mode.get()) {
         (false, _) => String::new(),
-        (true, Mode::Route) => picked().map(|shown| shown.tags).unwrap_or_default(),
+        (true, Mode::Route) => labels.get(),
         (true, Mode::Spread) => iso.get().map(|drawn| drawn.stamps).unwrap_or_default(),
         // The basemap has its own scale bar, and nothing of ours is drawn in
         // grid units over there for a distance tag to sit on.
@@ -2376,7 +2394,6 @@ mod tests {
             seconds,
             colours: Vec::new(),
             trace: String::new(),
-            tags: String::new(),
         };
         let plan = Plan {
             options: vec![one("Fastest", 600.0), one("Fewest changes", 800.0)],

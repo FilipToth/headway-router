@@ -796,3 +796,34 @@ fn the_projected_real_map_is_a_document_a_basemap_could_draw() {
         assert!(doc.contains(&format!("\"colour\":\"{}\"", line.colour)), "{}", line.name);
     }
 }
+
+#[test]
+fn every_section_of_a_real_map_can_be_labelled_without_planning_a_journey() {
+    // What the scale panel's checkbox draws. It is built from the map and the
+    // profile alone, which is the point: it used to be cut out of a planned
+    // route, so ticking the box with nothing planned drew nothing at all.
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+
+    let mut hops = Vec::with_capacity(net.edges.len());
+    let mut texts = Vec::with_capacity(net.edges.len());
+    for edge in &net.edges {
+        texts.push(format!("{:.1} km", scale.length(&edge.polyline)));
+        hops.push(edge.polyline.clone());
+    }
+    let layer = headway_core::tag(&hops, &texts);
+
+    assert_eq!(layer.matches("<text").count(), net.edges.len(), "one label per section");
+    assert!(net.edges.len() > 400, "only {} sections on the real map", net.edges.len());
+    assert!(!layer.contains("NaN") && !layer.contains("inf"), "a label went nowhere");
+    // Big, but the same order as the isochrone layer this map already draws.
+    assert!(layer.len() < 1_000_000, "{} bytes of labels", layer.len());
+
+    // A longer section reads as further than a shorter one, which is the whole
+    // reason for reading distances off the map.
+    let mut by_length: Vec<(f64, usize)> =
+        net.edges.iter().map(|e| (scale.length(&e.polyline), e.id.0)).collect();
+    by_length.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("no NaN lengths"));
+    let (shortest, longest) = (by_length[0], by_length[by_length.len() - 1]);
+    assert!(shortest.0 > 0.0 && longest.0 > shortest.0 * 2.0, "{shortest:?} {longest:?}");
+}

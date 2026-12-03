@@ -4,8 +4,10 @@
 //!                       [--route <from> <to>] [--find <query>] [--paint]
 //!                       [--profile <units>:<km>,...] [--centre <x>,<y>]
 //!                       [--headway <minutes>] [--walk <seconds>]
+//!                       [--dwell <seconds>]
 //!                       [--off <category>]...
 //!                       [--reach <station>] [--within <minutes>]
+//!                       [--place <lat>,<lon>[,<bearing>]] [--geojson <out.json>]
 //!                       [--save <out.headway>]
 //!
 //! The map may be a Tennessine `.svg` or a saved `.headway` file, which also
@@ -13,8 +15,8 @@
 
 use headway_core::network::{Marker, Shape};
 use headway_core::{
-    fade, options, parse, polyline_length, reach, tag, trace, Choice, Config, Network, Scale,
-    Services, Spread, StationId, Timing,
+    fade, options, parse, polyline_length, reach, tag, trace, world, Anchor, Choice, Config,
+    Network, Scale, Services, Spread, StationId, Timing,
 };
 use std::process::ExitCode;
 
@@ -25,8 +27,10 @@ fn main() -> ExitCode {
             "usage: headway <map.svg> [--lines] [--stations] [--warnings] [--line <name>] \
              [--route <from> <to>] [--find <query>] [--paint] \
              [--profile <units>:<km>,...] [--centre <x>,<y>] [--headway <minutes>] \
-             [--walk <seconds>] [--off <category>]... \
-             [--reach <station>] [--within <minutes>] [--save <out.headway>]"
+             [--walk <seconds>] [--dwell <seconds>] [--off <category>]... \
+             [--reach <station>] [--within <minutes>] \
+             [--place <lat>,<lon>[,<bearing>]] [--geojson <out.json>] \
+             [--save <out.headway>]"
         );
         return ExitCode::from(2);
     }
@@ -71,6 +75,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let anchor = placement(saved.as_ref(), &args);
+
+    if let Some(i) = args.iter().position(|a| a == "--geojson") {
+        let Some(out) = args.get(i + 1) else {
+            eprintln!("--geojson needs somewhere to write");
+            return ExitCode::from(2);
+        };
+        let Some(anchor) = anchor else {
+            eprintln!("--geojson needs --place <lat>,<lon>[,<bearing>], or a placed file");
+            return ExitCode::from(2);
+        };
+        let measure = scale(&net, saved.as_ref(), &args);
+        return project(&net, &measure, &anchor, out);
+    }
 
     if let Some(i) = args.iter().position(|a| a == "--find") {
         let Some(query) = args.get(i + 1) else {
@@ -127,7 +146,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|| path.to_string()),
         };
         let axis = saved.as_ref().and_then(|config| config.axis);
-        let text = Config::of(&name, &svg, &measure, axis, &services, &net).write();
+        let text = Config::of(&name, &svg, &measure, axis, anchor, &services, &net).write();
         if let Err(e) = std::fs::write(out, &text) {
             eprintln!("cannot write {out}: {e}");
             return ExitCode::FAILURE;
@@ -187,8 +206,9 @@ fn scale(net: &Network, saved: Option<&Config>, args: &[String]) -> Scale {
 }
 
 /// The map's service categories, with `--headway 12` putting every one of
-/// them on a twelve minute service and `--walk 90` lengthening the change —
-/// enough to see what frequency does to a route without a browser.
+/// them on a twelve minute service, `--dwell 45` standing every one of them
+/// longer at each stop, and `--walk 90` lengthening the change — enough to see
+/// what each of the three does to a route without a browser.
 ///
 /// `--off tram`, repeatable, is the routing panel's switches: it takes a
 /// category out of the routing and leaves everything about it otherwise alone.
@@ -212,6 +232,11 @@ fn seeded(net: &Network, saved: Option<&Config>, args: &[String]) -> Services {
     if let Some(minutes) = number("--headway") {
         for at in 0..services.categories().len() {
             services.set_headway(at, minutes);
+        }
+    }
+    if let Some(seconds) = number("--dwell") {
+        for at in 0..services.categories().len() {
+            services.set_dwell(at, seconds);
         }
     }
     if let Some(seconds) = number("--walk") {
@@ -527,10 +552,15 @@ fn route(
                 scale.km_per_unit(0.0),
                 scale.km_per_unit(scale.reach()),
             );
+            let stands: Vec<String> = services
+                .categories()
+                .iter()
+                .map(|c| format!("{} s on {}", c.dwell, c.name))
+                .collect();
             println!(
-                "  {} s stood at each stop; a change is {} across the platform \
-                 plus half the headway of whatever is boarded",
-                timing.dwell,
+                "  stood at each stop along the way: {}; a change is {} across the \
+                 platform plus half the headway of whatever is boarded",
+                stands.join(", "),
                 clock(timing.walk),
             );
             println!(
@@ -594,14 +624,22 @@ fn option(timing: &Timing, scale: &Scale, services: &Services, n: usize, pick: &
         scale.journey_km(net, journey),
     );
     for (i, leg) in journey.legs.iter().enumerate() {
+        // The stands are part of the leg's own clock, so they are said beside
+        // it: on a line that stops every few hundred metres they are most of
+        // the difference between two categories over the same track.
+        let stands = leg.edges.len().saturating_sub(1);
         println!(
-            "      {:<28}{:>3} station{}{:>9.1} km{:>8}  {}",
+            "      {:<28}{:>3} station{}{:>9.1} km{:>8}  {}{}",
             truncate(&net.line(leg.line).name, 27),
             leg.stations(),
             if leg.stations() == 1 { "" } else { "s" },
             scale.leg_km(net, leg),
             clock(timing.leg(leg)),
             every(services.headway_of(leg.line)),
+            match stands {
+                0 => String::new(),
+                n => format!(", standing {} s at {n} stop(s)", timing.dwell(leg.line)),
+            },
         );
         if let Some(next) = journey.legs.get(i + 1) {
             println!(
@@ -613,4 +651,56 @@ fn option(timing: &Timing, scale: &Scale, services: &Services, n: usize, pick: &
             );
         }
     }
+}
+
+/// Where the map sits on Earth: `--place 51.5074,-0.1278,18` as latitude,
+/// longitude and the bearing the drawn map's up points along, falling back to
+/// whatever the saved file was placed at.
+fn placement(saved: Option<&Config>, args: &[String]) -> Option<Anchor> {
+    let spec = args.iter().position(|a| a == "--place").and_then(|i| args.get(i + 1));
+    let Some(spec) = spec else {
+        return saved.and_then(|config| config.anchor);
+    };
+    let parts: Vec<f64> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let placed = match parts.len() {
+        2 => Anchor::new(parts[0], parts[1], 0.0),
+        3 => Anchor::new(parts[0], parts[1], parts[2]),
+        _ => None,
+    };
+    if placed.is_none() {
+        eprintln!("--place wants <lat>,<lon>[,<bearing>], as in 51.5074,-0.1278,18");
+    }
+    placed
+}
+
+/// The map projected onto Earth, written out as GeoJSON — the same document
+/// the geographic view hands the basemap, so what is checked here is what is
+/// drawn there.
+fn project(net: &Network, scale: &Scale, anchor: &Anchor, out: &str) -> ExitCode {
+    let doc = world::geojson(net, scale, anchor);
+    if let Err(e) = std::fs::write(out, &doc) {
+        eprintln!("cannot write {out}: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "placed at {:.4}, {:.4}, turned {:.1}° from north",
+        anchor.lat(),
+        anchor.lon(),
+        anchor.bearing(),
+    );
+    let (across, down) = world::span_km(net, scale);
+    println!("  the city is {across:.1} km across and {down:.1} km from top to bottom");
+    if let Some((w, s, e, n)) = world::extent(net, scale, anchor) {
+        println!("  longitude {w:.4} to {e:.4}, latitude {s:.4} to {n:.4}");
+    }
+    // A few stations by name, which is what makes a projection checkable
+    // against an atlas rather than only against itself.
+    let named: Vec<&headway_core::Station> =
+        net.stations.iter().filter(|s| s.is_searchable()).collect();
+    for station in named.iter().step_by(named.len().max(1) / 4 + 1).take(4) {
+        let (lon, lat) = world::place(scale, anchor, station.cell.centre());
+        println!("  {:<28} {lat:.5}, {lon:.5}", net.label(station.id));
+    }
+    println!("wrote {out}  ({} bytes)", doc.len());
+    ExitCode::SUCCESS
 }

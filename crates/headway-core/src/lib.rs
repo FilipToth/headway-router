@@ -17,6 +17,7 @@ pub mod search;
 pub mod service;
 pub mod svg;
 pub mod timing;
+pub mod world;
 
 pub use config::{Config, ConfigError};
 pub use grid::Cell;
@@ -31,3 +32,4 @@ pub use search::fold;
 pub use service::{Category, Services};
 pub use svg::{parse_view_box, root_inner, root_inner_range, view_box, ViewBox};
 pub use timing::Timing;
+pub use world::Anchor;

@@ -23,10 +23,11 @@
 //! name "muvit-amandleng.svg"
 //! centre -12.5 -15.5
 //! axis 150
+//! anchor 51.5074 -0.1278 18
 //! walk 60
 //! profile 0:0 13.6:4.1 27.2:9.6 40.8:17.9
-//! category "Metro" 80 1 1.2 5 on
-//! category "Commuter rail" 140 0.7 0.9 20 off
+//! category "Metro" 80 1 1.2 5 on 30
+//! category "Commuter rail" 140 0.7 0.9 20 off 45
 //! line 0 0 - "Line 1"
 //! line 1 1 7.5 "Commuter D"
 //! svg
@@ -47,7 +48,8 @@
 
 use crate::network::{Mode, Network};
 use crate::scale::Scale;
-use crate::service::Services;
+use crate::service::{Services, DEFAULT_DWELL};
+use crate::world::Anchor;
 use std::fmt;
 
 /// The format this writes. Read refuses anything higher, because a file from
@@ -70,6 +72,7 @@ struct Kind {
     brake: f64,
     headway: f64,
     allowed: bool,
+    dwell: f64,
 }
 
 /// A saved line: where it sat in the map's legend, what it was called there,
@@ -97,6 +100,9 @@ pub struct Config {
     /// The kilometre axis the profile was last framed against — a view of the
     /// profile rather than part of it, so a file may leave it out.
     pub axis: Option<f64>,
+    /// Where the map sits on Earth, for the geographic view. `None` for a map
+    /// nobody has placed yet, which is every map until somebody does.
+    pub anchor: Option<Anchor>,
     walk: f64,
     categories: Vec<Kind>,
     lines: Vec<Which>,
@@ -140,6 +146,7 @@ impl Config {
         svg: &str,
         scale: &Scale,
         axis: Option<f64>,
+        anchor: Option<Anchor>,
         services: &Services,
         net: &Network,
     ) -> Self {
@@ -154,6 +161,7 @@ impl Config {
                 brake: c.brake,
                 headway: c.headway,
                 allowed: services.allows(at),
+                dwell: c.dwell,
             })
             .collect();
         // Every line, not only the ones that were moved: a file that says
@@ -174,6 +182,7 @@ impl Config {
             svg: svg.to_string(),
             scale: scale.clone(),
             axis,
+            anchor,
             walk: services.walk(),
             categories,
             lines,
@@ -187,13 +196,21 @@ impl Config {
         if let Some(axis) = self.axis {
             out.push_str(&format!("axis {axis}\n"));
         }
+        if let Some(anchor) = self.anchor {
+            out.push_str(&format!(
+                "anchor {} {} {}\n",
+                anchor.lat(),
+                anchor.lon(),
+                anchor.bearing(),
+            ));
+        }
         out.push_str(&format!("walk {}\n", self.walk));
         let profile: Vec<String> =
             self.scale.points().iter().map(|(r, km)| format!("{r}:{km}")).collect();
         out.push_str(&format!("profile {}\n", profile.join(" ")));
         for kind in &self.categories {
             out.push_str(&format!(
-                "category {} {} {} {} {} {}\n",
+                "category {} {} {} {} {} {} {}\n",
                 quoted(&kind.name),
                 kind.top_speed,
                 kind.accel,
@@ -203,6 +220,7 @@ impl Config {
                     true => "on",
                     false => "off",
                 },
+                kind.dwell,
             ));
         }
         for which in &self.lines {
@@ -254,6 +272,7 @@ impl Config {
         let mut name = String::new();
         let mut centre = (0.0, 0.0);
         let mut axis = None;
+        let mut anchor = None;
         let mut walk = crate::service::DEFAULT_WALK;
         let mut points: Vec<(f64, f64)> = Vec::new();
         let mut categories: Vec<Kind> = Vec::new();
@@ -282,6 +301,14 @@ impl Config {
                     }
                 }
                 "axis" => axis = rest.first().and_then(|v| v.parse::<f64>().ok()),
+                // All three or none of it: half a placement is not a place,
+                // and a bearing on its own has nothing to turn.
+                "anchor" => {
+                    let number = |at: usize| rest.get(at).and_then(|v| v.parse::<f64>().ok());
+                    if let (Some(lat), Some(lon)) = (number(0), number(1)) {
+                        anchor = Anchor::new(lat, lon, number(2).unwrap_or(0.0));
+                    }
+                }
                 "walk" => {
                     if let Some(Ok(seconds)) = rest.first().map(|v| v.parse()) {
                         walk = seconds;
@@ -320,6 +347,7 @@ impl Config {
             svg: svg.to_string(),
             scale: Scale::from_points(centre, points),
             axis,
+            anchor,
             walk,
             categories,
             lines,
@@ -396,6 +424,7 @@ fn settle(services: &mut Services, at: usize, kind: &Kind) {
     services.set_brake(at, kind.brake);
     services.set_headway(at, kind.headway);
     services.set_allowed(at, kind.allowed);
+    services.set_dwell(at, kind.dwell);
 }
 
 fn kind(words: &[String]) -> Option<Kind> {
@@ -405,9 +434,11 @@ fn kind(words: &[String]) -> Option<Kind> {
         accel: words.get(2)?.parse().ok()?,
         brake: words.get(3)?.parse().ok()?,
         headway: words.get(4)?.parse().ok()?,
-        // Missing says on: a file that does not mention the switches is from
-        // before there were any, and everything was usable then.
+        // A missing field is one a file from before it existed could not have
+        // written, so it reads as what the app did before there was anything
+        // to say: everything usable, and the same stand everywhere.
         allowed: words.get(5).map(|v| v != "off").unwrap_or(true),
+        dwell: words.get(6).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DWELL),
     })
 }
 
@@ -514,6 +545,11 @@ mod tests {
         parse(MAP).expect("fixture parses")
     }
 
+    /// A placement nothing like the default one, which is no placement at all.
+    fn placed() -> Option<Anchor> {
+        Anchor::new(-33.8688, 151.2093, 42.5)
+    }
+
     /// Settings nothing like the defaults, so that a round trip that quietly
     /// fell back to them could not pass.
     fn fiddled(net: &Network) -> (Scale, Services) {
@@ -524,8 +560,10 @@ mod tests {
         services.set_accel(0, 1.4);
         services.set_brake(0, 1.6);
         services.set_headway(0, 2.5);
+        services.set_dwell(0, 24.0);
         let express = services.add("Express \"fast\" rail");
         services.set_top_speed(express, 180.0);
+        services.set_dwell(express, 75.0);
         services.set_allowed(express, false);
         services.assign(LineId(2), express);
         services.set_own_headway(LineId(1), Some(7.5));
@@ -538,11 +576,12 @@ mod tests {
         let net = net();
         let (scale, services) = fiddled(&net);
         let written =
-            Config::of("muvit.svg", MAP, &scale, Some(150.0), &services, &net).write();
+            Config::of("muvit.svg", MAP, &scale, Some(150.0), placed(), &services, &net).write();
 
         let read = Config::read(&written).expect("our own file reads");
         assert_eq!(read.name, "muvit.svg");
         assert_eq!(read.axis, Some(150.0));
+        assert_eq!(read.anchor, placed(), "where on Earth it was put, and its bearing");
         assert_eq!(read.scale, scale, "centre and profile both");
         assert_eq!(read.svg, MAP, "the map byte for byte");
 
@@ -560,12 +599,45 @@ mod tests {
         // would drift a little from the last.
         let net = net();
         let (scale, services) = fiddled(&net);
-        let once = Config::of("m.svg", MAP, &scale, None, &services, &net).write();
+        let once = Config::of("m.svg", MAP, &scale, None, placed(), &services, &net).write();
         let read = Config::read(&once).expect("reads");
         let (back, _) = read.services(&parse(&read.svg).expect("parses"));
-        let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, &back, &net).write();
+        let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, read.anchor, &back, &net).write();
         assert_eq!(once, twice);
         assert!(!once.contains("axis"), "an axis nobody set is not written");
+    }
+
+    #[test]
+    fn a_map_nobody_has_placed_on_earth_says_so_rather_than_guessing() {
+        // Every map is unplaced until somebody places it, and a file that says
+        // nothing about Earth must not come back claiming a spot in the Gulf
+        // of Guinea, which is where nought and nought is.
+        let net = net();
+        let (scale, services) = fiddled(&net);
+        let written = Config::of("m.svg", MAP, &scale, None, None, &services, &net).write();
+        assert!(!written.contains("anchor"), "nothing written about a place");
+        assert_eq!(Config::read(&written).expect("reads").anchor, None);
+
+        // A bearing on its own is not a placement, and neither is half a
+        // coordinate; nonsense is refused rather than clamped to the equator.
+        for line in ["anchor", "anchor 51.5", "anchor x y", "anchor NaN 0"] {
+            let text = format!(
+                "headway 1\n{line}\ncategory \"Metro\" 80 1 1.2 5 on 30\nsvg\n<svg/>",
+            );
+            assert_eq!(Config::read(&text).expect("reads").anchor, None, "from {line:?}");
+        }
+        // A latitude past the poles is brought back to where a map can be
+        // drawn, exactly as the panel would have done.
+        let text = "headway 1\n\
+                    anchor 91 540 -30\n\
+                    category \"Metro\" 80 1 1.2 5 on 30\n\
+                    svg\n<svg/>";
+        let anchor = Config::read(text).expect("reads").anchor.expect("a place");
+        assert_eq!(anchor.lat(), crate::world::MAX_LATITUDE);
+        // 540 is a turn and a half round the world, which is the date line;
+        // either sign of 180 names it, and the wrap settles on the one it does.
+        assert_eq!(anchor.lon().abs(), 180.0);
+        assert_eq!(anchor.bearing(), 330.0);
     }
 
     #[test]
@@ -574,7 +646,7 @@ mod tests {
         let mut services = Services::for_network(&net);
         services.rename(0, r#"He said "go\now""#);
         let scale = Scale::for_network(&net);
-        let written = Config::of("odd \"name\".svg", MAP, &scale, None, &services, &net).write();
+        let written = Config::of("odd \"name\".svg", MAP, &scale, None, None, &services, &net).write();
         let read = Config::read(&written).expect("reads");
         assert_eq!(read.name, "odd \"name\".svg");
         let (back, notes) = read.services(&net);
@@ -583,7 +655,7 @@ mod tests {
         // And a name cannot smuggle in a line of its own.
         let mut sneaky = Services::for_network(&net);
         sneaky.rename(0, "Metro\nsvg\n<svg/>");
-        let written = Config::of("m.svg", MAP, &scale, None, &sneaky, &net).write();
+        let written = Config::of("m.svg", MAP, &scale, None, None, &sneaky, &net).write();
         let read = Config::read(&written).expect("reads");
         assert_eq!(read.svg, MAP, "the map is still the map");
         assert_eq!(read.services(&net).0.categories()[0].name, "Metro\nsvg\n<svg/>");
@@ -635,8 +707,8 @@ mod tests {
         let text = "headway 1\n\
                     walk -40\n\
                     profile 10:4 nonsense 20:NaN 30:9\n\
-                    category \"Fast\" 9000 0 -2 0 on\n\
-                    category \"Odd\" NaN NaN NaN NaN off\n\
+                    category \"Fast\" 9000 0 -2 0 on 4000\n\
+                    category \"Odd\" NaN NaN NaN NaN off NaN\n\
                     line 0 1 0.01 \"North\"\n\
                     svg\n<svg/>";
         let read = Config::read(text).expect("reads");
@@ -648,13 +720,36 @@ mod tests {
         assert_eq!(services.categories()[0].accel, MIN_RATE);
         assert_eq!(services.categories()[0].brake, MIN_RATE);
         assert_eq!(services.categories()[0].headway, crate::service::MIN_HEADWAY);
+        assert_eq!(services.categories()[0].dwell, crate::service::MAX_DWELL);
         assert_eq!(services.walk(), 0.0);
         assert!(!services.allows(1));
         // A NaN leaves the value that was there rather than poisoning a time.
         assert!(services.categories()[1].top_speed.is_finite());
+        assert!(services.categories()[1].dwell.is_finite());
         assert_eq!(services.headway_of(LineId(0)), crate::service::MIN_HEADWAY);
         // The profile keeps the points that were numbers and drops the rest.
         assert_eq!(read.scale.points(), &[(0.0, 0.0), (10.0, 4.0), (30.0, 9.0)]);
+    }
+
+    #[test]
+    fn a_file_from_before_the_stands_were_a_setting_still_reads() {
+        // The one thing an older file is missing is the figure at the end of
+        // each category, and the answer is the flat thirty seconds every
+        // journey was timed with when that was the only choice there was.
+        let net = net();
+        let text = "headway 1\n\
+                    category \"Metro\" 80 1 1.2 5 on\n\
+                    category \"Tram\" 50 1.2 1.5 8 off\n\
+                    line 0 0 - \"North\"\n\
+                    svg\n<svg/>";
+        let read = Config::read(text).expect("reads");
+        let (services, notes) = read.services(&net);
+        assert!(notes.is_empty(), "{notes:?}");
+        for c in services.categories() {
+            assert_eq!(c.dwell, DEFAULT_DWELL, "{}", c.name);
+        }
+        // And writing it back now says so out loud.
+        assert!(read.write().contains("category \"Metro\" 80 1 1.2 5 on 30"));
     }
 
     #[test]
@@ -696,7 +791,7 @@ mod tests {
     fn a_file_written_on_windows_reads_the_same() {
         let net = net();
         let (scale, services) = fiddled(&net);
-        let written = Config::of("m.svg", MAP, &scale, Some(50.0), &services, &net).write();
+        let written = Config::of("m.svg", MAP, &scale, Some(50.0), None, &services, &net).write();
         let crlf = written.replace('\n', "\r\n");
         let read = Config::read(&crlf).expect("reads");
         assert_eq!(read.axis, Some(50.0));

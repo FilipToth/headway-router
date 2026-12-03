@@ -19,7 +19,11 @@
 //!   comes often. It is the frequency, not the station, that makes a change at
 //!   a twenty-minute commuter line cost four times one at a five-minute metro.
 //!
-//! [`DWELL`], the stand at an intermediate stop, is the remaining flat number.
+//! The stand at a stop along the way is the line's category's
+//! ([`Category::dwell`]), for the same reason the frequency is: a tram that
+//! stands fifteen seconds and a commuter train that stands three quarters of a
+//! minute are not the same journey over the same track. On a line with stops
+//! every few hundred metres the stands are the larger part of the ride.
 //!
 //! A line the planner may not use is still timed here. Switching a service
 //! category off in the routing panel does not change what riding it would
@@ -41,11 +45,9 @@
 use crate::network::{EdgeId, LineId, Network};
 use crate::route::{Journey, Leg};
 use crate::scale::Scale;
+#[cfg(doc)]
+use crate::service::Category;
 use crate::service::Services;
-
-/// Seconds stood at a stop along the way.
-pub const DWELL: f64 = 30.0;
-
 
 /// What riding this map costs, in seconds.
 ///
@@ -62,8 +64,8 @@ pub struct Timing<'a> {
     waits: Vec<f64>,
     /// Whether the planner may ride each line, by line index.
     ridable: Vec<bool>,
-    /// Seconds stood at an intermediate stop.
-    pub dwell: f64,
+    /// Seconds stood at a stop along the way on each line, by line index.
+    dwells: Vec<f64>,
     /// Seconds to walk across an interchange.
     pub walk: f64,
 }
@@ -96,7 +98,8 @@ impl<'a> Timing<'a> {
             .iter()
             .map(|line| line.routable && services.can_ride(line.id))
             .collect();
-        Self { net, seconds, waits, ridable, dwell: DWELL, walk: services.walk() }
+        let dwells = net.lines.iter().map(|line| services.dwell_of(line.id)).collect();
+        Self { net, seconds, waits, ridable, dwells, walk: services.walk() }
     }
 
     /// The map timed with a fresh scale and fresh service categories, which is
@@ -117,6 +120,12 @@ impl<'a> Timing<'a> {
     /// Seconds of expected wait for a line: half the gap between its services.
     pub fn wait(&self, line: LineId) -> f64 {
         self.waits.get(line.0).copied().unwrap_or(0.0)
+    }
+
+    /// Seconds stood at a stop along the way on a line, which is what its
+    /// service category stands for.
+    pub fn dwell(&self, line: LineId) -> f64 {
+        self.dwells.get(line.0).copied().unwrap_or(0.0)
     }
 
     /// Whether the planner may ride a line at all: its service category is
@@ -141,7 +150,7 @@ impl<'a> Timing<'a> {
     /// the leg's.
     pub fn leg(&self, leg: &Leg) -> f64 {
         let riding: f64 = leg.edges.iter().map(|id| self.edge(*id)).sum();
-        riding + self.dwell * leg.edges.len().saturating_sub(1) as f64
+        riding + self.dwell(leg.line) * leg.edges.len().saturating_sub(1) as f64
     }
 
     /// Seconds from boarding the first service to stepping off the last.
@@ -162,7 +171,7 @@ impl<'a> Timing<'a> {
         let onto = self.net.edge(edge).line;
         match arrived_on {
             None => riding,
-            Some(line) if line == onto => riding + self.dwell,
+            Some(line) if line == onto => riding + self.dwell(onto),
             Some(_) => riding + self.boarding(onto),
         }
     }
@@ -171,7 +180,7 @@ impl<'a> Timing<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::MAX_HEADWAY;
+    use crate::service::{DEFAULT_DWELL, MAX_HEADWAY};
     use crate::{fastest, parse, Mode, Services, StationId};
 
     /// Two lines over five stations, one of them slow.
@@ -240,7 +249,7 @@ mod tests {
         // And a leg is its segments plus a stand at each stop in between.
         for leg in &journey.legs {
             let riding: f64 = leg.edges.iter().map(|id| timing.edge(*id)).sum();
-            let stands = timing.dwell * (leg.edges.len() - 1) as f64;
+            let stands = timing.dwell(leg.line) * (leg.edges.len() - 1) as f64;
             assert!((timing.leg(leg) - riding - stands).abs() < 1e-9);
         }
     }
@@ -307,6 +316,47 @@ mod tests {
         );
         // The walk is the only part the frequency does not move.
         assert_eq!(rarely.walk, often.walk);
+    }
+
+    #[test]
+    fn a_leg_stands_for_as_long_as_the_line_it_rides_stands() {
+        let net = net();
+        let mut services = Services::for_network(&net);
+        let line = |name: &str| {
+            net.lines.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("{name}")).id
+        };
+        let plain = Timing::new(&net, &Scale::for_network(&net), &services);
+        let journey = fastest(&plain, at(&net, "Pier"), at(&net, "Ridge")).expect("a route");
+        assert_eq!(journey.transfers(), 0, "straight down the North line through Quay");
+
+        // Two segments with one stop in between, so the leg holds exactly one
+        // stand, and a minute longer standing is a minute longer journey.
+        services.set_dwell(0, DEFAULT_DWELL + 60.0);
+        let standing = Timing::new(&net, &Scale::for_network(&net), &services);
+        assert!(
+            (standing.journey(&journey) - plain.journey(&journey) - 60.0).abs() < 1e-9,
+            "{} s against {} s",
+            standing.journey(&journey),
+            plain.journey(&journey),
+        );
+
+        // With two categories standing for different lengths, the stand is
+        // the ridden line's and the search still reports what it searched on.
+        let brisk = services.add("Brisk");
+        services.assign(line("East"), brisk);
+        services.set_dwell(brisk, 5.0);
+        let mixed = Timing::new(&net, &Scale::for_network(&net), &services);
+        assert_eq!(mixed.dwell(line("East")), 5.0);
+        assert_eq!(mixed.dwell(line("North")), DEFAULT_DWELL + 60.0);
+        for (a, b) in [("Pier", "Tide"), ("Ridge", "Tide")] {
+            let found = fastest(&mixed, at(&net, a), at(&net, b)).expect("a route");
+            assert!(
+                (found.seconds - mixed.journey(&found)).abs() < 1e-9,
+                "{a} to {b}: searched {} s, reported {} s",
+                found.seconds,
+                mixed.journey(&found),
+            );
+        }
     }
 
     #[test]

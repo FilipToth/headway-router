@@ -1,15 +1,18 @@
 use headway_core::service::{
-    MAX_HEADWAY, MAX_RATE, MAX_SPEED, MAX_WALK, MIN_HEADWAY, MIN_RATE, MIN_SPEED,
+    MAX_DWELL, MAX_HEADWAY, MAX_RATE, MAX_SPEED, MAX_WALK, MIN_DWELL, MIN_HEADWAY, MIN_RATE,
+    MIN_SPEED,
 };
 use headway_core::reach::{self, BAND_INK, BANDS};
+use headway_core::world::{self, MAX_LATITUDE};
 use headway_core::{
-    config, fade, options, parse, root_inner_range, tag, trace, Category, Choice, Config, LineId,
-    Network, Scale, Services, Spread, StationId, Timing, ViewBox,
+    config, fade, options, parse, root_inner_range, tag, trace, Anchor, Category, Choice, Config,
+    LineId, Network, Scale, Services, Spread, StationId, Timing, ViewBox,
 };
 use leptos::ev::{DragEvent, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::sync::Arc;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement};
 
@@ -30,6 +33,48 @@ const MAX_MINUTES: f64 = 240.0;
 const PICK_RADIUS: f64 = 16.0;
 /// How far a pointer may travel and still be a tap rather than a pan.
 const PICK_DRIFT: f64 = 5.0;
+/// Where the basemap looks before a city has been put anywhere: far enough out
+/// to find any continent, close enough to recognise one.
+const WORLD_ZOOM: f64 = 1.4;
+/// The element the basemap is built into.
+const GLOBE: &str = "globe";
+/// A document with nothing in it, for clearing the basemap's overlay.
+const EMPTY_GEOJSON: &str = "{\"type\":\"FeatureCollection\",\"features\":[]}";
+
+/// The geographic view's basemap, which is MapLibre GL driven from `world.js`.
+///
+/// Only the drawing is over there. Where every station goes is worked out in
+/// [`world`] from the same profile the router measures with, and what crosses
+/// this boundary is finished GeoJSON in degrees.
+#[wasm_bindgen]
+extern "C" {
+    /// Builds the map, once. Returns an empty string, or why there is no map.
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = start)]
+    fn world_start(into: &str, lat: f64, lon: f64, zoom: f64, place: &js_sys::Function) -> String;
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = data)]
+    fn world_data(geojson: &str);
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = centre)]
+    fn world_centre(lat: f64, lon: f64, shown: bool);
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = frame)]
+    fn world_frame(west: f64, south: f64, east: f64, north: f64);
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = resize)]
+    fn world_resize();
+}
+
+/// Whether the basemap's code arrived at all.
+///
+/// It comes from a CDN, so it may not have: a blocked script or no connection
+/// leaves the page working and this view empty. Checked before every call,
+/// because calling into a namespace that is not there would throw across the
+/// wasm boundary and take the whole app down with it.
+fn world_there() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    js_sys::Reflect::get(&win, &JsValue::from_str("headwayWorld"))
+        .map(|found| found.is_object())
+        .unwrap_or(false)
+}
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -155,6 +200,8 @@ enum Mode {
     Route,
     /// What is within half an hour of here.
     Spread,
+    /// Where on Earth all of this would be.
+    World,
 }
 
 /// An isochrone, worked out for one origin and one limit.
@@ -898,8 +945,9 @@ fn ServicePanel(
             </div>
 
             <p class="panel-note">
-                "Every line runs at the speed of the category it is in, and as often as \
-                 it says beside its name. Categories start from the way the map draws its \
+                "Every line runs at the speed of the category it is in, stands at a stop \
+                 for as long as that category does, and comes as often as it says beside \
+                 its name. Categories start from the way the map draws its \
                  lines, which is all the file says about service. Drag a line onto another \
                  category — or tap the line, then tap the category."
             </p>
@@ -928,12 +976,14 @@ fn ServicePanel(
                     services.with(|s| {
                         s.categories().get(at).map_or(String::new(), |c| {
                             format!(
-                                "Reaches {:.0} km/h in {}, {}. A 1 km hop takes {}, \
-                                 and changing onto one costs {} on average.",
+                                "Reaches {:.0} km/h in {}, {}. A 1 km hop takes {} and \
+                                 then stands {}, and changing onto one costs {} on \
+                                 average.",
                                 c.top_speed,
                                 km_text(c.distance_to_top() / 1000.0),
                                 secs_text(c.time_to_top()),
                                 secs_text(c.run_time(1.0)),
+                                secs_text(c.dwell),
                                 secs_text(c.headway * 60.0 / 2.0),
                             )
                         })
@@ -1030,6 +1080,24 @@ fn ServicePanel(
                                        on:change=move |ev| {
                                            if let Ok(v) = event_target_value(&ev).parse() {
                                                services.update(|s| s.set_brake(at, v));
+                                           }
+                                       } />
+                            </label>
+                            // Wide, because it is the one here whose label
+                            // needs a sentence rather than a unit: where the
+                            // stops are close together it moves a journey
+                            // more than the top speed above it does.
+                            <label class="wide">"Seconds stood at each stop"
+                                <input class="num" type="number" step="5"
+                                       min=MIN_DWELL.to_string() max=MAX_DWELL.to_string()
+                                       title="Doors open, passengers off and on, doors \
+                                              closed. Paid at every stop passed through \
+                                              along the way, and not at the one the \
+                                              passenger gets off at."
+                                       prop:value=move || of(|c| c.dwell)
+                                       on:change=move |ev| {
+                                           if let Ok(v) = event_target_value(&ev).parse() {
+                                               services.update(|s| s.set_dwell(at, v));
                                            }
                                        } />
                             </label>
@@ -1168,6 +1236,14 @@ fn App() -> impl IntoView {
     // is drawn.
     let focus = RwSignal::new(None::<StationId>);
     let minutes = RwSignal::new(30.0f64);
+    // Where the city sits on Earth, for the geographic view. `None` until
+    // somebody puts it somewhere, which is the honest state for a map that
+    // carries nothing about the planet.
+    let anchor = RwSignal::new(None::<Anchor>);
+    // What the geographic view has to say for itself: a basemap that would not
+    // load, or coordinates that were not coordinates.
+    let geo_note = RwSignal::new(None::<String>);
+    let typed = RwSignal::new(String::new());
     // Replaced the moment a map loads, since a scale only describes one map.
     let scale = RwSignal::new(Scale::from_points((0.0, 0.0), Vec::new()));
     // The graph's kilometre axis, which is a view of the profile rather than
@@ -1291,6 +1367,9 @@ fn App() -> impl IntoView {
         (false, _) => String::new(),
         (true, Mode::Route) => picked().map(|shown| shown.tags).unwrap_or_default(),
         (true, Mode::Spread) => iso.get().map(|drawn| drawn.stamps).unwrap_or_default(),
+        // The basemap has its own scale bar, and nothing of ours is drawn in
+        // grid units over there for a distance tag to sit on.
+        (true, Mode::World) => String::new(),
     };
 
     window_event_listener(leptos::ev::resize, move |_| size.set(window_size()));
@@ -1324,6 +1403,7 @@ fn App() -> impl IntoView {
                 start_scale(&network, scale, y_max);
                 services.set(Services::for_network(&network));
                 notice.set(None);
+                anchor.set(None);
             }
             Some(config) => {
                 let (kept, notes) = config.services(&network);
@@ -1335,6 +1415,7 @@ fn App() -> impl IntoView {
                 scale.set(config.scale);
                 y_max.set(axis);
                 services.set(kept);
+                anchor.set(config.anchor);
                 notice.set((!notes.is_empty()).then(|| notes.join(" · ")));
             }
         }
@@ -1359,6 +1440,7 @@ fn App() -> impl IntoView {
             &held.svg,
             &scale.get_untracked(),
             Some(y_max.get_untracked()),
+            anchor.get_untracked(),
             &services.get_untracked(),
             &held.net,
         )
@@ -1368,6 +1450,120 @@ fn App() -> impl IntoView {
             error.set(Some("This browser would not take the file.".into()));
         }
     };
+
+    // Brings the whole projected city into view.
+    let frame_city = move || {
+        let Some(placed) = anchor.get_untracked() else {
+            return;
+        };
+        let measure = scale.get_untracked();
+        let box_ =
+            doc.with_untracked(|held| world::extent(&held.as_ref()?.net, &measure, &placed));
+        if let (Some((w, s, e, n)), true) = (box_, world_there()) {
+            world_frame(w, s, e, n);
+        }
+    };
+
+    // Puts the city down, wherever that is, and frames it the first time.
+    let put = move |lat: f64, lon: f64| {
+        let first = anchor.with_untracked(Option::is_none);
+        anchor.update(|held| match held.as_mut() {
+            Some(had) => {
+                had.set_lat(lat);
+                had.set_lon(lon);
+            }
+            None => *held = Anchor::at(lat, lon),
+        });
+        geo_note.set(None);
+        if first {
+            frame_city();
+        }
+    };
+
+    // A latitude and a longitude as they are written anywhere worth copying
+    // them from: "51.5074, -0.1278", with a bearing after them if you like.
+    let put_typed = move || {
+        let raw = typed.get_untracked();
+        let numbers: Vec<f64> = raw
+            .split([',', ';', ' ', '/'])
+            .filter_map(|part| part.trim().parse().ok())
+            .collect();
+        match numbers.len() >= 2 {
+            false => geo_note.set(Some(
+                "Two numbers: a latitude and a longitude, as in 51.5074, -0.1278.".into(),
+            )),
+            true => {
+                put(numbers[0], numbers[1]);
+                if let Some(bearing) = numbers.get(2) {
+                    anchor.update(|held| {
+                        if let Some(had) = held.as_mut() {
+                            had.set_bearing(*bearing);
+                        }
+                    });
+                }
+                typed.set(String::new());
+            }
+        }
+    };
+
+    // The projected network, rebuilt only while the geographic view is the one
+    // on screen: it is a few hundred thousand numbers, and no other view wants
+    // them. It depends on the profile as much as on the placement, because the
+    // profile is what gives the city its shape and its size.
+    let projected = Memo::new(move |_| -> Option<String> {
+        if mode.get() != Mode::World {
+            return None;
+        }
+        let placed = anchor.get()?;
+        let measure = scale.get();
+        doc.with(|held| Some(world::geojson(&held.as_ref()?.net, &measure, &placed)))
+    });
+
+    // Built on first sight rather than at load, so a session that never opens
+    // this view never fetches a tile.
+    let started = RwSignal::new(false);
+    Effect::new(move |_| {
+        if mode.get() != Mode::World || doc.with(Option::is_none) {
+            return;
+        }
+        if !world_there() {
+            geo_note.set(Some(
+                "The basemap could not be loaded. It is fetched from a CDN the first time \
+                 this view is opened, so it needs a connection then."
+                    .into(),
+            ));
+            return;
+        }
+        if !started.get_untracked() {
+            let dropped = Closure::<dyn FnMut(f64, f64)>::new(put);
+            let (lat, lon, zoom) = match anchor.get_untracked() {
+                Some(had) => (had.lat(), had.lon(), 11.0),
+                // Nowhere in particular, far enough out to find anywhere.
+                None => (20.0, 0.0, WORLD_ZOOM),
+            };
+            let trouble = world_start(GLOBE, lat, lon, zoom, dropped.as_ref().unchecked_ref());
+            // The basemap outlives every scope this could be dropped in, and
+            // there is exactly one of these for the life of the page.
+            dropped.forget();
+            if !trouble.is_empty() {
+                geo_note.set(Some(trouble));
+                return;
+            }
+            started.set(true);
+            if anchor.with_untracked(Option::is_some) {
+                frame_city();
+            }
+        }
+        // A map built or left in a hidden box has no idea how big it is.
+        world_resize();
+        if let Some(text) = projected.get() {
+            world_data(&text);
+        }
+        match anchor.get() {
+            Some(placed) => world_centre(placed.lat(), placed.lon(), true),
+            None => world_centre(0.0, 0.0, false),
+        }
+    });
 
     let on_file = move |ev: Event| {
         let Some(input) = ev.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else {
@@ -1512,7 +1708,12 @@ fn App() -> impl IntoView {
                accept=".svg,.headway,image/svg+xml,text/plain"
                on:change=on_file />
 
-        <div class="viewport" class:picking=move || mode.get() == Mode::Spread
+        // Always in the document, because MapLibre needs somewhere that
+        // already exists to build into, and shown only for the view using it.
+        <div id=GLOBE class="globe" class:hidden=move || mode.get() != Mode::World></div>
+
+        <div class="viewport" class:hidden=move || mode.get() == Mode::World
+             class:picking=move || mode.get() == Mode::Spread
              class:dragging=move || drag.with(Option::is_some)
              on:pointerdown=on_pointer_down
              on:pointermove=on_pointer_move
@@ -1534,6 +1735,7 @@ fn App() -> impl IntoView {
                     <g class="route" inner_html=move || match mode.get() {
                         Mode::Route => picked().map(|shown| shown.trace).unwrap_or_default(),
                         Mode::Spread => iso.get().map(|drawn| drawn.layer).unwrap_or_default(),
+                        Mode::World => String::new(),
                     } />
                     <g inner_html=d.over />
 
@@ -1594,6 +1796,9 @@ fn App() -> impl IntoView {
                     <button class="seg" class:on=move || mode.get() == Mode::Spread
                             aria-pressed=move || (mode.get() == Mode::Spread).to_string()
                             on:click=move |_| mode.set(Mode::Spread)>"Travel time"</button>
+                    <button class="seg" class:on=move || mode.get() == Mode::World
+                            aria-pressed=move || (mode.get() == Mode::World).to_string()
+                            on:click=move |_| mode.set(Mode::World)>"Geography"</button>
                 </div>
 
                 <div class="topleft">
@@ -1608,6 +1813,9 @@ fn App() -> impl IntoView {
                                 _ => None,
                             }),
                             Mode::Spread => iso.get().map(|drawn| drawn.css),
+                            // Nothing of the drawn map is on screen to push
+                            // back: the basemap has replaced it.
+                            Mode::World => None,
                         };
                         sheet.map(|css| view! { <style>{css}</style> })
                     }}
@@ -1825,6 +2033,137 @@ fn App() -> impl IntoView {
                                 }.into_any()
                             }
                         }}
+                    </div>
+
+                    <div class="planner" class:hidden=move || mode.get() != Mode::World>
+                        {move || match anchor.get() {
+                            None => view! {
+                                <p class="panel-note">
+                                    "A Tennessine map says nothing about Earth, so the first \
+                                     thing this view needs is somewhere to be. Click the \
+                                     basemap to drop the city there, or paste a latitude and \
+                                     longitude."
+                                </p>
+                                <div class="row">
+                                    <input class="place" type="text"
+                                           placeholder="51.5074, -0.1278"
+                                           aria-label="Latitude and longitude"
+                                           prop:value=move || typed.get()
+                                           on:input=move |ev| typed.set(event_target_value(&ev))
+                                           on:keydown=move |ev: KeyboardEvent| {
+                                               if ev.key() == "Enter" {
+                                                   put_typed();
+                                               }
+                                           } />
+                                    <button class="btn btn-wide"
+                                            on:click=move |_| put_typed()>"Place"</button>
+                                </div>
+                            }.into_any(),
+                            Some(placed) => view! {
+                                <div class="nums">
+                                    <label>"Latitude"
+                                        <input class="num" type="number" step="0.01"
+                                               min=(-MAX_LATITUDE).to_string()
+                                               max=MAX_LATITUDE.to_string()
+                                               prop:value=move || placed.lat()
+                                               on:change=move |ev| {
+                                                   if let Ok(v) = event_target_value(&ev).parse() {
+                                                       anchor.update(|held| {
+                                                           if let Some(had) = held.as_mut() {
+                                                               had.set_lat(v);
+                                                           }
+                                                       });
+                                                   }
+                                               } />
+                                    </label>
+                                    <label>"Longitude"
+                                        <input class="num" type="number" step="0.01"
+                                               min="-180" max="180"
+                                               prop:value=move || placed.lon()
+                                               on:change=move |ev| {
+                                                   if let Ok(v) = event_target_value(&ev).parse() {
+                                                       anchor.update(|held| {
+                                                           if let Some(had) = held.as_mut() {
+                                                               had.set_lon(v);
+                                                           }
+                                                       });
+                                                   }
+                                               } />
+                                    </label>
+                                </div>
+
+                                <div class="row">
+                                    <span class="row-label">"North"</span>
+                                    // Live rather than on change: turning a city
+                                    // to fit a coastline is done by eye.
+                                    <input class="slider" type="range" min="0" max="359"
+                                           step="1"
+                                           aria-label="Bearing the map is turned to"
+                                           prop:value=move || placed.bearing()
+                                           on:input=move |ev| {
+                                               if let Ok(v) = event_target_value(&ev).parse() {
+                                                   anchor.update(|held| {
+                                                       if let Some(had) = held.as_mut() {
+                                                           had.set_bearing(v);
+                                                       }
+                                                   });
+                                               }
+                                           } />
+                                    <input class="num mins" type="number" step="1" min="0"
+                                           max="360" aria-label="Bearing in degrees"
+                                           prop:value=move || placed.bearing().round()
+                                           on:change=move |ev| {
+                                               if let Ok(v) = event_target_value(&ev).parse() {
+                                                   anchor.update(|held| {
+                                                       if let Some(had) = held.as_mut() {
+                                                           had.set_bearing(v);
+                                                       }
+                                                   });
+                                               }
+                                           } />
+                                </div>
+
+                                <p class="cat-note">{move || {
+                                    let measure = scale.get();
+                                    doc.with(|held| held.as_ref().map(|held| {
+                                        let (across, down) = world::span_km(&held.net, &measure);
+                                        format!(
+                                            "{} across and {} from top to bottom, which is \
+                                             the profile in the scale panel talking rather \
+                                             than anything the map knows. Drag that profile \
+                                             and the city grows or shrinks here with it.",
+                                            km_text(across),
+                                            km_text(down),
+                                        )
+                                    }))
+                                }}</p>
+
+                                <div class="row">
+                                    <button class="btn btn-wide"
+                                            title="Bring the whole city into view"
+                                            on:click=move |_| frame_city()>"Fit"</button>
+                                    <button class="btn btn-wide"
+                                            title="Take the city off the map again"
+                                            on:click=move |_| {
+                                                anchor.set(None);
+                                                world_centre(0.0, 0.0, false);
+                                                world_data(EMPTY_GEOJSON);
+                                            }>"Lift"</button>
+                                </div>
+
+                                <p class="panel-note">
+                                    "Drag the pin to move the city; turn it with the bearing \
+                                     above, which is where north on the drawn map points. The \
+                                     track comes out bent because a schematic is drawn to no \
+                                     single scale, the middle large so the interchanges fit \
+                                     and the suburbs squeezed so the map ends, and undoing \
+                                     that is what puts a station where it would really be."
+                                </p>
+                            }.into_any(),
+                        }}
+                        {move || geo_note.get().map(|note| view! {
+                            <p class="plan-note">{note}</p>
+                        })}
                     </div>
                 </div>
             }

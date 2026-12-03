@@ -164,6 +164,14 @@ in this map are labelled *only* with the tram icon.
    Journey *times* are this plus `service::Services` (what each line is and how
    fast it runs), put together in `timing::Timing` — which the planner then
    searches on, so the route it picks and the time it shows come from one model.
+   Beyond the running there are the stands and the changes: a stand at every
+   stop passed through, charged at the ridden line's category rate
+   (`Category::dwell`), and at a change the walk across plus half the headway
+   of whatever is boarded. The stand is a category's number rather than one
+   figure for the whole map because it is about the stock and the platforms,
+   and because where the stops are a few hundred metres apart the stands are a
+   larger share of the ride than the top speed on the tin: a line standing
+   forty-five seconds a stop is a different map from one standing fifteen.
    A category can also be switched off (`Services::allows`), which takes its
    lines out of the search while leaving everything else about them alone. That
    switch lives in the routing panel rather than the service settings: it is a
@@ -187,10 +195,23 @@ in this map are labelled *only* with the tram icon.
    frontier from the arrival instead gives every line through a junction a free
    change and draws banded track past stations the limit does not include —
    which is why the per-line arrivals are kept and not just the best one.
+   The same warp answers a question the map cannot: where on Earth any of this
+   is. `world::place` runs `Scale::warp` to get kilometres from the centre and
+   then needs only an `Anchor` (a latitude, a longitude and the bearing the
+   drawn map's up points along) to turn that into degrees, so the geographic
+   view is the distance model already in use, read as a position instead of as
+   a length. The bearing turns the *city*, not the camera: which way a map's
+   north points is a fact about where the city is. Two things worth knowing
+   before trusting what it draws. A straight piece of drawn track does not stay
+   straight, so `world::geojson` samples along a segment the way
+   `Scale::length` measures one; those bends are the distortion the schematic
+   was hiding, not an artefact. And the geography is only ever as good as the
+   profile, which starts as a guess at a shape rather than a measurement, so an
+   undragged map projects to roughly the right form at quite the wrong size.
    None of that work is in the map, and none of it can be reconstructed from
    one, so `config::Config` saves the map *and* the settings as a single file:
-   a text header of profile, categories and switches, then the SVG verbatim
-   after an `svg` line. The map travels inside it because a profile is measured
+   a text header of profile, categories, switches and placement, then the SVG
+   verbatim after an `svg` line. The map travels inside it because a profile is measured
    in that map's grid units from a point in that map's coordinates and a
    category holds lines by their place in that map's legend — the two halves
    are one thing, and splitting them would only invite them apart.

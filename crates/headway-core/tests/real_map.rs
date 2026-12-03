@@ -6,8 +6,8 @@
 
 use headway_core::network::Shape;
 use headway_core::{
-    fade, fastest, options, parse, reach, root_inner_range, trace, Cell, Config, Network, Scale,
-    Services, Spread, Timing,
+    fade, fastest, options, parse, reach, root_inner_range, trace, world, Anchor, Cell, Config,
+    Network, Scale, Services, Spread, Timing,
 };
 
 fn real_map() -> Option<Network> {
@@ -334,6 +334,46 @@ fn a_fresh_map_sorts_its_lines_by_how_they_are_drawn() {
 }
 
 #[test]
+fn standing_longer_at_every_stop_lengthens_a_real_journey_by_just_that() {
+    // A stand is charged once per stop passed through, nowhere else, and on a
+    // real itinerary there are enough of them for an off-by-one to show.
+    let net = map_or_skip!();
+    let from = net.station_named("Zamalek").expect("Zamalek is on the map");
+    let to = net.station_named("Xiguan").expect("Xiguan is on the map");
+    let scale = Scale::for_network(&net);
+    let mut services = Services::for_network(&net);
+
+    let set = |services: &mut Services, seconds: f64| {
+        for at in 0..services.categories().len() {
+            services.set_dwell(at, seconds);
+        }
+    };
+    set(&mut services, 0.0);
+    let rolling = Timing::new(&net, &scale, &services);
+    let through = fastest(&rolling, from, to).expect("a route across the city");
+    let stands: usize = through.legs.iter().map(|leg| leg.edges.len() - 1).sum();
+    assert!(stands > 5, "only {stands} stops along the way to time");
+
+    set(&mut services, 45.0);
+    let standing = Timing::new(&net, &scale, &services);
+    let want = 45.0 * stands as f64;
+    assert!(
+        (standing.journey(&through) - rolling.journey(&through) - want).abs() < 1e-6,
+        "the same itinerary went from {} s to {} s, which is not {want} s more",
+        rolling.journey(&through),
+        standing.journey(&through),
+    );
+
+    // And the search, free to go another way round now that the stops cost
+    // something, never comes back with worse than that itinerary — and still
+    // reports exactly what it searched on.
+    let picked = fastest(&standing, from, to).expect("a route");
+    assert!(picked.seconds <= standing.journey(&through) + 1e-9);
+    assert!((picked.seconds - standing.journey(&picked)).abs() < 1e-9);
+    assert!(picked.seconds > through.seconds, "standing cannot be free");
+}
+
+#[test]
 fn a_real_map_and_its_settings_survive_a_saved_file() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../muvit-amandleng.svg");
     let Ok(svg) = std::fs::read_to_string(path) else {
@@ -348,6 +388,9 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
     let mut services = Services::for_network(&net);
     for at in 0..services.categories().len() {
         services.set_headway(at, 3.0);
+        // A different stand in each, so one carried onto the wrong category
+        // could not pass either.
+        services.set_dwell(at, 15.0 + 10.0 * at as f64);
     }
     services.rename(0, "Underground");
     services.set_allowed(services.categories().len() - 1, false);
@@ -355,13 +398,17 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
     let busy = net.lines[2].id;
     services.set_own_headway(busy, Some(1.5));
 
-    let written = Config::of("muvit-amandleng.svg", &svg, &scale, Some(150.0), &services, &net)
-        .write();
+    // Placed on Earth, turned, so the geographic view comes back too.
+    let anchor = headway_core::Anchor::new(-26.2041, 28.0473, 19.5);
+    let written =
+        Config::of("muvit-amandleng.svg", &svg, &scale, Some(150.0), anchor, &services, &net)
+            .write();
     let read = Config::read(&written).expect("our own file reads");
     assert_eq!(read.svg, svg, "half a megabyte of map, byte for byte");
     assert_eq!(read.scale, scale);
     assert_eq!(read.axis, Some(150.0));
     assert_eq!(read.name, "muvit-amandleng.svg");
+    assert_eq!(read.anchor, anchor, "and where on Earth it was put");
 
     // The map in the file parses to the same map — parsing is deterministic,
     // which is what lets a category hold its lines by index at all.
@@ -381,7 +428,7 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
     assert_eq!(before.legs, after.legs);
 
     // Saving what was loaded gives the same file back, so no save drifts.
-    let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, &back, &again).write();
+    let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, read.anchor, &back, &again).write();
     assert_eq!(written, twice);
 }
 
@@ -628,5 +675,124 @@ fn a_real_frontier_never_runs_past_the_limit_it_is_drawn_for() {
         for piece in &drawn {
             assert!(piece.seconds <= limit + 1e-9, "a piece drawn from {} s", piece.seconds);
         }
+    }
+}
+
+/// Great-circle kilometres between two `(lon, lat)` positions.
+fn apart((lon_a, lat_a): (f64, f64), (lon_b, lat_b): (f64, f64)) -> f64 {
+    let r = 6371.0088_f64;
+    let (p1, p2) = (lat_a.to_radians(), lat_b.to_radians());
+    let (dp, dl) = (p2 - p1, (lon_b - lon_a).to_radians());
+    let h = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * r * h.sqrt().asin()
+}
+
+#[test]
+fn a_real_map_lands_on_earth_the_size_its_own_profile_says_it_is() {
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+    let anchor = Anchor::new(-26.2041, 28.0473, 19.5).expect("a place");
+
+    // The centre is the one point that does not move.
+    let (lon, lat) = world::place(&scale, &anchor, scale.centre);
+    assert_eq!((lon, lat), (anchor.lon(), anchor.lat()));
+
+    // 452 stations, all of them somewhere, in a box the size of a city rather
+    // than the size of a continent.
+    let (w, s, e, n) = world::extent(&net, &scale, &anchor).expect("a map with stations");
+    assert!(w < anchor.lon() && anchor.lon() < e, "the centre is inside: {w} {e}");
+    assert!(s < anchor.lat() && anchor.lat() < n, "the centre is inside: {s} {n}");
+    let (across, down) = world::span_km(&net, &scale);
+    assert!(
+        (10.0..400.0).contains(&across) && (10.0..400.0).contains(&down),
+        "a default profile should give a city, not a country: {across} x {down} km",
+    );
+    // The box agrees with those kilometres: a degree of latitude is 111 km.
+    // Checked north-up, because a turned city fills a larger box of latitude
+    // and longitude than its own width and height, exactly as a tilted
+    // rectangle does.
+    let upright = Anchor::at(anchor.lat(), anchor.lon()).expect("a place");
+    let (uw, us, ue, un) = world::extent(&net, &scale, &upright).expect("stations");
+    assert!(
+        ((un - us) * 111.19 - down).abs() / down < 0.01,
+        "{} km of latitude against {down} km of city",
+        (un - us) * 111.19,
+    );
+    let belt = anchor.lat().to_radians().cos();
+    assert!(
+        ((ue - uw) * 111.19 * belt - across).abs() / across < 0.01,
+        "{} km of longitude against {across} km of city",
+        (ue - uw) * 111.19 * belt,
+    );
+
+    // Every gap on the globe is the gap the warp gave it. This is the claim
+    // that makes it a projection of this map and not a picture of it, and on
+    // 452 stations there is nowhere for a dropped cosine to hide.
+    let named: Vec<&headway_core::Station> =
+        net.stations.iter().filter(|st| st.is_searchable()).collect();
+    let mut checked = 0;
+    for pair in named.chunks(2).filter(|c| c.len() == 2) {
+        let (from, to) = (pair[0].cell.centre(), pair[1].cell.centre());
+        let (wa, wb) = (scale.warp(from), scale.warp(to));
+        let want = (wb.0 - wa.0).hypot(wb.1 - wa.1);
+        if want < 1e-6 {
+            continue;
+        }
+        let globe = apart(
+            world::place(&scale, &anchor, from),
+            world::place(&scale, &anchor, to),
+        );
+        assert!(
+            (globe - want).abs() / want < 0.005,
+            "{} to {}: {globe} km placed against {want} km warped",
+            net.label(pair[0].id),
+            net.label(pair[1].id),
+        );
+        checked += 1;
+    }
+    assert!(checked > 100, "only {checked} pairs checked");
+
+    // Turning the city is rigid: a bearing moves every station and changes no
+    // distance between any two of them.
+    let turned = Anchor::new(anchor.lat(), anchor.lon(), 160.0).expect("a place");
+    let ends = [named[0], named[named.len() / 3], named[named.len() - 1]];
+    for pair in [(ends[0], ends[1]), (ends[1], ends[2]), (ends[0], ends[2])] {
+        let (a, b) = (pair.0.cell.centre(), pair.1.cell.centre());
+        let before = apart(world::place(&scale, &anchor, a), world::place(&scale, &anchor, b));
+        let after = apart(world::place(&scale, &turned, a), world::place(&scale, &turned, b));
+        assert!((before - after).abs() < 0.01, "{before} km became {after} km");
+    }
+    for station in &ends {
+        let at = station.cell.centre();
+        assert_ne!(
+            world::place(&scale, &anchor, at),
+            world::place(&scale, &turned, at),
+            "{} did not move at all", net.label(station.id),
+        );
+    }
+}
+
+#[test]
+fn the_projected_real_map_is_a_document_a_basemap_could_draw() {
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+    let anchor = Anchor::new(35.6762, 139.6503, 0.0).expect("a place");
+    let doc = world::geojson(&net, &scale, &anchor);
+
+    // One feature per segment of routable track and one per station.
+    assert_eq!(doc.matches("\"kind\":\"stop\"").count(), net.stations.len());
+    let tracks = doc.matches("\"kind\":\"track\"").count();
+    assert!(tracks > 0 && tracks <= net.edges.len(), "{tracks} of {}", net.edges.len());
+    assert!(doc.starts_with('{') && doc.ends_with("]}"));
+    assert_eq!(doc.matches('[').count(), doc.matches(']').count(), "brackets balance");
+    assert_eq!(doc.matches('{').count(), doc.matches('}').count(), "braces balance");
+    // Half a megabyte of map comes out as a few hundred kilobytes of degrees:
+    // worth knowing, because this crosses into the browser on every change.
+    assert!(doc.len() > 50_000, "{} bytes is too little for 452 stations", doc.len());
+    assert!(doc.len() < 4_000_000, "{} bytes is too much to hand a basemap", doc.len());
+    // Every line's own colour travels with its track, and no station name
+    // broke out of its string.
+    for line in net.lines.iter().take(5) {
+        assert!(doc.contains(&format!("\"colour\":\"{}\"", line.colour)), "{}", line.name);
     }
 }

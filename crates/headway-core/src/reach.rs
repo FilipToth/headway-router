@@ -251,7 +251,7 @@ impl Spread {
                 let line = net.edge(*held).line;
                 let arrived = *self.aboard.get(&(from, line))?;
                 Some(match line == onto {
-                    true => arrived + timing.dwell,
+                    true => arrived + timing.dwell(line),
                     false => arrived + timing.boarding(onto),
                 })
             })
@@ -736,9 +736,9 @@ mod tests {
             .expect("Quay to Ridge");
         let out = spread.departure(&timing, at(&net, "Quay"), onward.id).expect("boardable");
         assert!(
-            (out - quay - timing.dwell).abs() < 1e-9,
+            (out - quay - timing.dwell(north)).abs() < 1e-9,
             "{out} s should be {quay} s and a {} s stand",
-            timing.dwell,
+            timing.dwell(north),
         );
         // And the origin itself departs at once, on any line it has.
         for edge in &net.station(at(&net, "Pier")).edges {

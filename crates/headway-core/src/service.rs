@@ -26,10 +26,15 @@
 //! a question about the map; "can I get there without taking one?" is a
 //! question about one journey, and the answer belongs next to the journey.
 //!
-//! Two figures here are the journey's rather than any one line's — the walk
-//! across an interchange ([`Services::walk`]) and, still fixed,
-//! [`crate::timing::DWELL`]. The walk is kept with the categories because that
-//! is where it is edited, next to the frequencies it is added to.
+//! The stand at a stop is a category's too ([`Category::dwell`]). A tram with
+//! two doors and a step up is not a metro with a dozen and a level platform,
+//! and where the stops are a few hundred metres apart the stands add up to
+//! more of the ride than the top speed on the tin ever gets to.
+//!
+//! One figure here is the journey's rather than any one line's: the walk
+//! across an interchange ([`Services::walk`]). It is kept with the categories
+//! because that is where it is edited, next to the frequencies it is added
+//! to.
 
 use crate::network::{LineId, Mode, Network};
 
@@ -48,6 +53,13 @@ pub const MAX_WALK: f64 = 900.0;
 /// Closest together and furthest apart two services may run, in minutes.
 pub const MIN_HEADWAY: f64 = 0.5;
 pub const MAX_HEADWAY: f64 = 120.0;
+/// Seconds stood at a stop along the way: the usual figure, and the least and
+/// most a category may be set to. Nought is a stop nobody is getting off at;
+/// five minutes is a timing point, and anything beyond that is a layover
+/// rather than a stop.
+pub const DEFAULT_DWELL: f64 = 30.0;
+pub const MIN_DWELL: f64 = 0.0;
+pub const MAX_DWELL: f64 = 300.0;
 /// Longest category name kept. Names are display text, not identifiers.
 pub const MAX_NAME: usize = 40;
 
@@ -64,6 +76,10 @@ pub struct Category {
     /// Minutes between services, which is what a wait is made of. A line in
     /// the category may say otherwise; see [`Services::headway_of`].
     pub headway: f64,
+    /// Seconds stood at a stop: doors open, passengers off and on, doors
+    /// closed. Paid at every stop passed through along the way, and not at the
+    /// one the passenger gets off at.
+    pub dwell: f64,
 }
 
 impl Category {
@@ -275,6 +291,12 @@ impl Services {
         }
     }
 
+    pub fn set_dwell(&mut self, category: usize, seconds: f64) {
+        if let Some(c) = self.categories.get_mut(category) {
+            c.dwell = sane(seconds, MIN_DWELL, MAX_DWELL, c.dwell);
+        }
+    }
+
     /// Whether the planner may ride the lines in a category.
     ///
     /// A category that is not there reads as off: there is nothing in it to
@@ -303,6 +325,14 @@ impl Services {
             .copied()
             .flatten()
             .unwrap_or_else(|| self.categories[self.category_of(line)].headway)
+    }
+
+    /// Seconds stood at a stop on a line, which is its category's figure.
+    /// Unlike the frequency this is not a line's to differ on: how long the
+    /// doors stand open is about the stock and the platforms, which is exactly
+    /// what a category is.
+    pub fn dwell_of(&self, line: LineId) -> f64 {
+        self.categories.get(self.category_of(line)).map_or(DEFAULT_DWELL, |c| c.dwell)
     }
 
     /// The line's own figure, if it has one. `None` means it follows its
@@ -355,12 +385,16 @@ fn name_of(mode: Mode) -> &'static str {
 /// Starting numbers for a kind of service. Ordinary figures for ordinary
 /// stock, and every one of them is meant to be edited.
 fn from_mode(name: &str, mode: Mode) -> Category {
-    let (top_speed, accel, brake, headway) = match mode {
-        Mode::Metro => (80.0, 1.0, 1.2, 5.0),
-        Mode::Tram => (50.0, 1.2, 1.5, 8.0),
-        Mode::CommuterRail => (140.0, 0.7, 0.9, 20.0),
+    // The stands differ as much as the speeds do: a tram's two doors and a
+    // step up are quick with a handful of passengers, a metro's dozen level
+    // doors are quick with a crowd, and a commuter train stands while a long
+    // one empties onto a single platform.
+    let (top_speed, accel, brake, headway, dwell) = match mode {
+        Mode::Metro => (80.0, 1.0, 1.2, 5.0, 30.0),
+        Mode::Tram => (50.0, 1.2, 1.5, 8.0, 20.0),
+        Mode::CommuterRail => (140.0, 0.7, 0.9, 20.0, 45.0),
     };
-    Category { name: trimmed(name), top_speed, accel, brake, headway }
+    Category { name: trimmed(name), top_speed, accel, brake, headway, dwell }
 }
 
 #[cfg(test)]
@@ -369,6 +403,13 @@ mod tests {
 
     fn services() -> Services {
         Services::fresh(5, "Metro", Mode::Metro)
+    }
+
+    /// Stock with the three numbers a run takes, and nothing interesting
+    /// about the rest of it.
+    fn stock(top_speed: f64, accel: f64, brake: f64) -> Category {
+        let name = "Metro".into();
+        Category { name, top_speed, accel, brake, headway: 5.0, dwell: DEFAULT_DWELL }
     }
 
     #[test]
@@ -428,8 +469,10 @@ mod tests {
     fn a_new_category_starts_from_the_default_so_it_is_already_usable() {
         let mut s = services();
         s.set_top_speed(0, 95.0);
+        s.set_dwell(0, 20.0);
         let next = s.add("High speed metro");
         assert_eq!(s.categories()[next].top_speed, 95.0);
+        assert_eq!(s.categories()[next].dwell, 20.0);
         assert_eq!(s.categories()[next].name, "High speed metro");
         assert!(s.lines_in(next).is_empty(), "and empty until something is dragged in");
     }
@@ -489,6 +532,54 @@ mod tests {
         assert_eq!(s.headway_of(LineId(0)), MIN_HEADWAY);
         s.set_own_headway(LineId(0), Some(f64::INFINITY));
         assert_eq!(s.headway_of(LineId(0)), MIN_HEADWAY, "nonsense leaves what was there");
+    }
+
+    #[test]
+    fn a_kind_of_service_stands_at_a_stop_for_as_long_as_it_is_set_to() {
+        let mut s = services();
+        assert_eq!(s.categories()[0].dwell, DEFAULT_DWELL);
+        assert_eq!(s.dwell_of(LineId(0)), DEFAULT_DWELL);
+
+        let tram = s.add("Tram");
+        s.set_dwell(tram, 15.0);
+        s.assign(LineId(3), tram);
+        assert_eq!(s.dwell_of(LineId(3)), 15.0, "its category's stand");
+        assert_eq!(s.dwell_of(LineId(0)), DEFAULT_DWELL, "and nothing else moves");
+
+        // A stand is the category's and only the category's: how long the
+        // doors are open is about the stock, so there is nothing for a line
+        // to say about it the way it does about its frequency.
+        s.assign(LineId(3), 0);
+        assert_eq!(s.dwell_of(LineId(3)), DEFAULT_DWELL);
+        assert_eq!(s.dwell_of(LineId(99)), DEFAULT_DWELL, "and a line that is not there");
+    }
+
+    #[test]
+    fn a_stand_no_timetable_would_hold_is_clamped() {
+        let mut s = services();
+        s.set_dwell(0, -10.0);
+        assert_eq!(s.categories()[0].dwell, MIN_DWELL, "a stop nobody gets off at");
+        s.set_dwell(0, 10_000.0);
+        assert_eq!(s.categories()[0].dwell, MAX_DWELL, "beyond this it is a layover");
+        s.set_dwell(0, 45.0);
+        s.set_dwell(0, f64::NAN);
+        assert_eq!(s.categories()[0].dwell, 45.0, "and nonsense leaves what was there");
+        s.set_dwell(42, 10.0);
+        assert_eq!(s.categories().len(), 1, "a category that is not there is ignored");
+    }
+
+    #[test]
+    fn each_kind_of_service_starts_from_the_stand_it_usually_keeps() {
+        // The drawing is the only thing the file says about service, and it is
+        // worth as much of a guess here as it is for the speeds.
+        let metro = from_mode("Metro", Mode::Metro);
+        let tram = from_mode("Tram", Mode::Tram);
+        let rail = from_mode("Commuter rail", Mode::CommuterRail);
+        assert!(tram.dwell < metro.dwell, "{} s against {} s", tram.dwell, metro.dwell);
+        assert!(rail.dwell > metro.dwell, "{} s against {} s", rail.dwell, metro.dwell);
+        for c in [&metro, &tram, &rail] {
+            assert!((MIN_DWELL..=MAX_DWELL).contains(&c.dwell), "{} s", c.dwell);
+        }
     }
 
     #[test]
@@ -569,7 +660,7 @@ mod tests {
     fn a_long_run_speeds_up_runs_and_slows_down() {
         // 72 km/h is 20 m/s: 20 s and 200 m to get there at 1 m/s², 10 s and
         // 100 m to stop at 2 m/s². Ten km leaves 9.7 km in the middle.
-        let c = Category { name: "Metro".into(), top_speed: 72.0, accel: 1.0, brake: 2.0, headway: 5.0 };
+        let c = stock(72.0, 1.0, 2.0);
         assert!((c.time_to_top() - 20.0).abs() < 1e-9);
         assert!((c.distance_to_top() - 200.0).abs() < 1e-9);
         let want = 20.0 + 10.0 + 9_700.0 / 20.0;
@@ -578,7 +669,7 @@ mod tests {
 
     #[test]
     fn a_short_hop_never_reaches_top_speed() {
-        let c = Category { name: "Metro".into(), top_speed: 72.0, accel: 1.0, brake: 2.0, headway: 5.0 };
+        let c = stock(72.0, 1.0, 2.0);
         // 300 m is exactly the two ramps, so it touches top speed and no more.
         let touching = c.run_time(0.3);
         assert!((touching - 30.0).abs() < 1e-9, "got {touching}");
@@ -594,7 +685,7 @@ mod tests {
     fn the_run_is_continuous_where_the_two_cases_meet() {
         // The seam between "reaches top speed" and "does not" is where a
         // mistake would hide, so it is walked across.
-        let c = Category { name: "Metro".into(), top_speed: 80.0, accel: 1.0, brake: 1.2, headway: 5.0 };
+        let c = stock(80.0, 1.0, 1.2);
         let seam = (c.distance_to_top() + c.top_ms().powi(2) / (2.0 * c.brake)) / 1000.0;
         let (just_under, just_over) = (c.run_time(seam - 1e-6), c.run_time(seam + 1e-6));
         assert!((just_under - just_over).abs() < 1e-3, "{just_under} vs {just_over}");

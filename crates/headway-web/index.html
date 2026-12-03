@@ -5,7 +5,23 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Headway</title>
     <link data-trunk rel="rust" data-wasm-opt="z" />
+
+    <!-- The geographic view's basemap. MapLibre GL draws raster OpenStreetMap
+         tiles, which need no key, and our projected lines over them; the pin is
+         exact so a release cannot change what this page does under us. -->
+    <link rel="stylesheet"
+          href="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/5.24.1/maplibre-gl.css"
+          integrity="sha512-KIMsMWIdnoG9OwZa+oaIafmbDonqck1UCmq+/zcUi2aaZ97N9QE6TqpTM+n36EO40HGh64hU/375zxtjx7WTyQ==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/5.24.1/maplibre-gl.js"
+            integrity="sha512-2CQ15eKGQFXMbdYigOqtulNip19/AwroCJMW00f6BaZlF1QiQyKsubw/TVPKzz0FdqU9V7ryADY6W2NYF2Fg9Q==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <link data-trunk rel="copy-file" href="world.js" />
+
+    <!-- Last, so the app has the final say on anything MapLibre also styles.
+         Its stylesheet puts `position: relative` on whatever container it is
+         given, which silently collapsed the basemap's box to no height when
+         this link came first. -->
     <link data-trunk rel="css" href="styles.css" />
+    <script src="world.js"></script>
   </head>
   <body></body>
 </html>

@@ -480,6 +480,55 @@ body {
    a station typed into one is still there on the way back. */
 .hidden { display: none; }
 
+/* ---------- geography ----------
+
+   The basemap takes the same box as the schematic stage and sits under every
+   panel. MapLibre draws into its own canvas, so nothing here styles the map
+   itself; the overrides below only make its controls and its credit read as
+   part of this app rather than as a default blue web map. */
+/* By id, not by class: MapLibre puts `maplibregl-map` on this very element
+   and its own stylesheet makes that `position: relative`, which takes the
+   size out of `inset` and collapses the box to no height at all. An id
+   outranks a class whatever order the stylesheets load in. Width and height
+   are spelled out for the same reason: belt as well as braces. */
+#globe {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+}
+.globe canvas { outline: none; }
+.maplibregl-ctrl-bottom-left,
+.maplibregl-ctrl-bottom-right { z-index: 2; }
+.maplibregl-ctrl-attrib {
+  font: inherit;
+  font-size: .62rem;
+}
+.maplibregl-ctrl-attrib a { color: inherit; }
+
+/* A latitude and a longitude pasted in from anywhere. */
+.place {
+  flex: 1;
+  min-width: 0;
+  height: 1.9rem;
+  padding: 0 .45rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: .78rem;
+}
+.place:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* The bearing, which is dragged rather than typed most of the time. */
+.slider {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+}
+
 /* ---------- travel time ---------- */
 
 .legend {
@@ -678,6 +727,7 @@ body {
 /* Two by two rather than a row of four: at this width four fields would be
    narrower than the numbers in them. */
 .nums { display: grid; grid-template-columns: repeat(2, 1fr); gap: .3rem; }
+.nums label.wide { grid-column: 1 / -1; }
 .nums label {
   display: flex;
   flex-direction: column;

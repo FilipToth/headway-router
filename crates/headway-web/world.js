@@ -22,34 +22,140 @@
 
   var SOURCE = 'headway-network';
 
-  // Raster OpenStreetMap, which needs no key and no account. Attribution is
-  // the source's own, so MapLibre puts the credit in the corner itself and it
-  // cannot be lost by restyling.
-  var STYLE = {
-    version: 8,
-    sources: {
-      basemap: {
-        type: 'raster',
-        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-        tileSize: 256,
-        maxzoom: 19,
-        attribution:
-          '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
-      },
-    },
-    layers: [{ id: 'basemap', type: 'raster', source: 'basemap' }],
+  var BASE = 'basemap';
+
+  // Which basemap, how far its own colour is pulled out from under the lines,
+  // and what ink the lines are drawn in over it. Decided in Rust, in one
+  // table; this side only draws what it is handed. Set before the map is built
+  // and swapped live afterwards.
+  var look = {
+    tiles: '',
+    credit: '',
+    maxZoom: 19,
+    saturation: 0,
+    brightnessMin: 0,
+    brightnessMax: 1,
+    contrast: 0,
+    opacity: 1,
+    casing: '#ffffff',
+    stopFill: '#ffffff',
+    stopRing: '#1b1b1f',
+    backdrop: '#f4f4f7',
+    dark: false,
   };
+
+  function tiles() {
+    return {
+      type: 'raster',
+      tiles: [look.tiles],
+      tileSize: 256,
+      maxzoom: look.maxZoom,
+      // The source's own credit, so MapLibre draws it itself and no amount of
+      // restyling can lose it.
+      attribution: look.credit,
+    };
+  }
+
+  function toning() {
+    return {
+      'raster-saturation': look.saturation,
+      'raster-brightness-min': look.brightnessMin,
+      'raster-brightness-max': look.brightnessMax,
+      'raster-contrast': look.contrast,
+      'raster-opacity': look.opacity,
+    };
+  }
+
+  function style() {
+    var sources = {};
+    var layers = [];
+    if (look.tiles) {
+      sources[BASE] = tiles();
+      layers.push({ id: BASE, type: 'raster', source: BASE, paint: toning() });
+    }
+    return { version: 8, sources: sources, layers: layers };
+  }
+
+  // Swaps the basemap under the lines and repaints the lines to suit it.
+  //
+  // The raster layer is removed and re-added rather than edited, because that
+  // is the one way that also replaces the credit in the corner; `beforeId`
+  // keeps it underneath the network. Then the overlay's own ink: the casing
+  // exists to lift a coloured line off what is behind it, so on a dark basemap
+  // it has to be dark. Getting that wrong is what makes a theme look worse
+  // than no theme at all.
+  function dress() {
+    // The backdrop is plain CSS and can be set whenever.
+    if (into) into.style.background = look.backdrop;
+    if (!map) return;
+    // Too early to touch the style: MapLibre would refuse, so this waits for
+    // the load it is already going to get.
+    if (!ready()) {
+      pending.dress = true;
+      return;
+    }
+    pending.dress = false;
+    // A new basemap gets a clean slate: whatever the last one could not fetch
+    // is not this one's fault.
+    refused = 0;
+    unsay();
+    guard('swapping the basemap', function () {
+      if (map.getLayer(BASE)) map.removeLayer(BASE);
+      if (map.getSource(BASE)) map.removeSource(BASE);
+      if (look.tiles) {
+        map.addSource(BASE, tiles());
+        var under = map.getLayer('headway-casing') ? 'headway-casing' : undefined;
+        map.addLayer({ id: BASE, type: 'raster', source: BASE, paint: toning() }, under);
+      }
+    });
+    if (!painted) return;
+    guard('repainting the network', function () {
+      map.setPaintProperty('headway-casing', 'line-color', look.casing);
+      map.setPaintProperty('headway-casing', 'line-opacity', look.dark ? 0.9 : 0.8);
+      map.setPaintProperty('headway-stop', 'circle-color', look.stopFill);
+      map.setPaintProperty('headway-stop', 'circle-stroke-color', look.stopRing);
+    });
+  }
 
   var map = null;
   var into = null;
   var handle = null;
   var painted = false;
+  // Whether the initial style has parsed, which is the only thing that decides
+  // whether MapLibre will accept a new source or layer.
+  //
+  // Tracked here rather than asked of `map.isStyleLoaded()`, which answers a
+  // different question than its name suggests: it is false whenever a tile is
+  // in flight, and false again the moment a source is updated. Gating style
+  // changes on it looked right and meant that every handover of the network
+  // after the first was filed away and never applied, and that no basemap
+  // could be swapped once the first one had finished loading.
+  var styled = false;
   var watcher = null;
   var onPlace = null;
   var said = null;
   var ticker = null;
+  var refused = 0;
   // What arrived before there was a map to put it on.
-  var pending = { data: null, centre: null, frame: null, start: null };
+  var pending = { data: null, centre: null, frame: null, start: null, dress: false };
+
+  // Nothing in this file may throw into wasm: an exception crossing back takes
+  // the whole app down with it, and the symptom is never where the cause is.
+  // Learned the hard way — MapLibre refuses `addSource` and `addLayer` until
+  // its style has loaded, and a theme pushed one frame too early threw from
+  // here, aborting the very call that drew the network.
+  function guard(what, body) {
+    try {
+      body();
+    } catch (e) {
+      console.warn('[headway] ' + what + ':', e);
+    }
+  }
+
+  // Whether MapLibre will accept changes to the style yet.
+  function ready() {
+    return !!map && styled;
+  }
 
   function nothing() {
     return { type: 'FeatureCollection', features: [] };
@@ -180,7 +286,11 @@
       source: SOURCE,
       filter: ['==', ['get', 'kind'], 'track'],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#ffffff', 'line-opacity': 0.8, 'line-width': thickness(1.9) },
+      paint: {
+        'line-color': look.casing,
+        'line-opacity': look.dark ? 0.9 : 0.8,
+        'line-width': thickness(1.9),
+      },
     });
     map.addLayer({
       id: 'headway-track',
@@ -204,14 +314,22 @@
           13, ['case', ['>', ['get', 'lines'], 1], 4.5, 2.6],
           17, ['case', ['>', ['get', 'lines'], 1], 8.0, 5.0],
         ],
-        'circle-color': '#ffffff',
-        'circle-stroke-color': '#1b1b1f',
+        'circle-color': look.stopFill,
+        'circle-stroke-color': look.stopRing,
         'circle-stroke-width': thickness(0.45),
         'circle-opacity': 0.95,
       },
     });
     painted = true;
     pending.data = null;
+    // The basemap goes under the network, which only exists as of now.
+    dress();
+  }
+
+  /// `paint` under guard: if MapLibre refuses a layer, the network simply is
+  /// not drawn, rather than the exception reaching wasm and taking the app.
+  function painting() {
+    guard('drawing the network', paint);
   }
 
   // The city's centre, as a handle you can pick up and put down somewhere else.
@@ -242,11 +360,17 @@
   // it is just not yet.
   function build() {
     if (map || !sized(into)) return;
+    // A fresh map has a fresh style to wait for.
+    styled = false;
+    // Checked here and not only in `start`, because this is the one place a
+    // map is made and `resize`, the observer and the watchdog all call it. Of
+    // those, only `start` ever reported a reason.
+    if (typeof maplibregl === 'undefined' || !gpu()) return;
     var at = pending.start || { lat: 20, lon: 0, zoom: 1.4 };
     try {
       map = new maplibregl.Map({
         container: into,
-        style: STYLE,
+        style: style(),
         center: [at.lon, at.lat],
         zoom: at.zoom,
         attributionControl: { compact: false },
@@ -269,12 +393,26 @@
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
     map.on('error', function (e) {
-      // Worth saying out loud: a tile that will not load looks exactly like a
-      // bug in the projection from the outside.
-      console.warn('[headway] basemap:', (e && e.error && e.error.message) || e);
+      var why = (e && e.error && e.error.message) || String(e);
+      console.warn('[headway] basemap:', why);
+      // Tiles that will not come look exactly like a bug in the projection
+      // from the outside, so after a few of them the box says which it is.
+      // A handful rather than one, because a single tile failing on a flaky
+      // connection is not a reason to cry off a whole basemap.
+      if (!look.tiles) return;
+      if (e && e.sourceId && e.sourceId !== BASE) return;
+      refused += 1;
+      if (refused === 4) {
+        say('these tiles would not load, so there is nothing behind the city; ' +
+          'try another basemap, or "No basemap"');
+      }
     });
     map.on('load', function () {
-      paint();
+      // Before anything that wants to touch the style, because they all ask.
+      styled = true;
+      painting();
+      // A theme that arrived while the style was still loading.
+      if (pending.dress) dress();
       if (pending.centre) {
         hold(pending.centre.lat, pending.centre.lon);
         pending.centre = null;
@@ -284,6 +422,7 @@
         pending.frame = null;
       }
     });
+    if (into) into.style.background = look.backdrop;
     // Clicking bare basemap is how an unplaced city gets put down.
     map.on('click', function (e) {
       if (onPlace && !handle) onPlace(e.lngLat.lat, e.lngLat.lng);
@@ -339,6 +478,20 @@
       return '';
     },
 
+    // The basemap and the ink drawn over it, as the JSON Rust wrote. Safe
+    // before there is a map: it is remembered and used when one is built.
+    theme: function (text) {
+      var want;
+      try {
+        want = JSON.parse(text);
+      } catch (e) {
+        console.warn('[headway] the basemap theme would not parse:', e);
+        return;
+      }
+      look = want;
+      dress();
+    },
+
     // The projected network, as the GeoJSON text Rust wrote.
     data: function (text) {
       var parsed;
@@ -348,26 +501,34 @@
         console.warn('[headway] the projected map would not parse:', e);
         return;
       }
+      // Only whether the source exists, which `painted` says. Handing new
+      // data to a source that is already there is not a style change and
+      // needs no readiness: gating it on one is what stopped the network ever
+      // being redrawn.
       if (!map || !painted) {
         pending.data = parsed;
         return;
       }
-      var source = map.getSource(SOURCE);
-      if (source) source.setData(parsed);
+      guard('handing over the network', function () {
+        var source = map.getSource(SOURCE);
+        if (source) source.setData(parsed);
+      });
     },
 
     // Shows the centre handle at a place, or takes it away again.
     centre: function (lat, lon, shown) {
       if (!shown) {
         pending.centre = null;
-        drop();
+        guard('taking the pin away', drop);
         return;
       }
       if (!map) {
         pending.centre = { lat: lat, lon: lon };
         return;
       }
-      hold(lat, lon);
+      guard('moving the pin', function () {
+        hold(lat, lon);
+      });
     },
 
     // Frames a box, which is how the whole city is brought into view.
@@ -376,22 +537,34 @@
         pending.frame = [west, south, east, north];
         return;
       }
-      map.fitBounds([[west, south], [east, north]], { padding: 48, duration: 600, maxZoom: 16 });
+      guard('framing the city', function () {
+        map.fitBounds([[west, south], [east, north]], {
+          padding: 48,
+          duration: 600,
+          maxZoom: 16,
+        });
+      });
     },
 
     look: function (lat, lon, zoom) {
       if (!map) return;
-      map.easeTo({ center: [lon, lat], zoom: zoom, duration: 500 });
+      guard('moving the camera', function () {
+        map.easeTo({ center: [lon, lat], zoom: zoom, duration: 500 });
+      });
     },
 
     // A nudge from the app when this view is shown. The observer does the real
     // work; this only covers the frame before it has reported.
     resize: function () {
-      build();
-      if (map) map.resize();
-      window.requestAnimationFrame(function () {
+      guard('resizing', function () {
         build();
         if (map) map.resize();
+      });
+      window.requestAnimationFrame(function () {
+        guard('resizing', function () {
+          build();
+          if (map) map.resize();
+        });
       });
     },
 

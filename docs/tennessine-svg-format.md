@@ -176,6 +176,29 @@ in this map are labelled *only* with the tram icon.
    lines out of the search while leaving everything else about them alone. That
    switch lives in the routing panel rather than the service settings: it is a
    question about one journey, not about what a tram is.
+   Money is the other cost of riding, and it does not behave like the seconds.
+   A `service::Tariff` is a base fare, a rate per km, and a rule for how they
+   meet: added (a boarding charge and then a rate) or whichever is greater (the
+   base as a *minimum* fare). The base is charged once per **category** a
+   journey uses, not per journey and not per boarding — two metro legs either
+   side of a change are one metro fare — which is what lets one kind of service
+   be priced out of short hops without making every change on the map dear. So
+   a fare is not a sum of edge weights, and `route::cheapest` cannot simply be
+   handed to Dijkstra: what is additive is the per-km part, so the search
+   minimises that and the bases are settled afterwards, over every subset of
+   the categories. That is exact when the base is a surcharge (the run over
+   exactly the categories the true optimum uses can pay no more bases and no
+   more distance) and a best-of-candidates when it is a floor, which is why
+   every candidate is priced by `Timing::fare` — the same function that prices
+   what is shown — and compared on that rather than on what the search
+   minimised. The number on the card is never a guess, even when the choice of
+   card is. Whether it is *offered* is a separate judgement, and not a plain
+   multiple of the quickest the way the other options are: on a two-minute hop
+   no multiple leaves room for anything, so a cheaper journey is allowed either
+   `THRIFT` times as long or `THRIFT_SLACK` longer, whichever is the more
+   generous. That slack is what makes the option appear exactly where the
+   saving is most dramatic — two stops on a dear railway against a quarter of
+   an hour on the metro.
    One answer is rarely the whole answer, so `route::options` puts the same
    model to a few different questions — quickest, fewest changes, and the
    quickest way round each line the best answer leans on — and offers whichever
@@ -208,6 +231,21 @@ in this map are labelled *only* with the tram icon.
    was hiding, not an artefact. And the geography is only ever as good as the
    profile, which starts as a guess at a shape rather than a measurement, so an
    undragged map projects to roughly the right form at quite the wrong size.
+   Which basemap it is drawn over is a `world::Basemap`, and a theme there is
+   deliberately more than a tile URL. It carries the overlay's own ink as well,
+   because the white casing that lifts a coloured line off a pale basemap is
+   the very thing that smears it on a dark one; tiles and ink change together
+   or the themes make contrast worse rather than better. And every theme that
+   fetches anything fetches the *same* tiles — OpenStreetMap's own — toned in
+   the browser with `raster-saturation` and a squeezed brightness range rather
+   than rendered elsewhere. That is the second lesson, and it was learned by
+   shipping the other way first: a renderer that hands out handsome grey
+   basemaps is a renderer that can start asking for an API key, and five themes
+   pointing at one died together when it did. Toning keyless tiles ourselves
+   looks a shade plainer and cannot be withdrawn. Past that there is a basemap
+   that takes a tile template from the user (a key in the query string and all,
+   saved with the map, credited to whatever host it names) and one that fetches
+   nothing at all, which is what a blocked tile server leaves you with.
    None of that work is in the map, and none of it can be reconstructed from
    one, so `config::Config` saves the map *and* the settings as a single file:
    a text header of profile, categories, switches and placement, then the SVG

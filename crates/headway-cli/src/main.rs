@@ -4,10 +4,11 @@
 //!                       [--route <from> <to>] [--find <query>] [--paint]
 //!                       [--profile <units>:<km>,...] [--centre <x>,<y>]
 //!                       [--headway <minutes>] [--walk <seconds>]
-//!                       [--dwell <seconds>]
+//!                       [--dwell <seconds>] [--fare <base>,<per-km>[,add|min]]
 //!                       [--off <category>]...
 //!                       [--reach <station>] [--within <minutes>]
 //!                       [--place <lat>,<lon>[,<bearing>]] [--geojson <out.json>]
+//!                       [--basemap <name>]
 //!                       [--save <out.headway>]
 //!
 //! The map may be a Tennessine `.svg` or a saved `.headway` file, which also
@@ -27,9 +28,11 @@ fn main() -> ExitCode {
             "usage: headway <map.svg> [--lines] [--stations] [--warnings] [--line <name>] \
              [--route <from> <to>] [--find <query>] [--paint] \
              [--profile <units>:<km>,...] [--centre <x>,<y>] [--headway <minutes>] \
-             [--walk <seconds>] [--dwell <seconds>] [--off <category>]... \
+             [--walk <seconds>] [--dwell <seconds>] \
+             [--fare <base>,<per-km>[,add|min]] [--off <category>]... \
              [--reach <station>] [--within <minutes>] \
              [--place <lat>,<lon>[,<bearing>]] [--geojson <out.json>] \
+             [--basemap <name>] \
              [--save <out.headway>]"
         );
         return ExitCode::from(2);
@@ -145,8 +148,19 @@ fn main() -> ExitCode {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string()),
         };
-        let axis = saved.as_ref().and_then(|config| config.axis);
-        let text = Config::of(&name, &svg, &measure, axis, anchor, &services, &net).write();
+        let mut look = saved.as_ref().map(Config::look).unwrap_or_default();
+        look.anchor = anchor;
+        if let Some(want) = args.iter().position(|a| a == "--basemap").and_then(|i| args.get(i + 1))
+        {
+            match headway_core::BASEMAPS.iter().find(|look| look.id == want.as_str()) {
+                Some(found) => look.basemap = found.id.to_string(),
+                None => {
+                    let known: Vec<&str> = headway_core::BASEMAPS.iter().map(|l| l.id).collect();
+                    eprintln!("no basemap called {want:?}; try one of {}", known.join(", "));
+                }
+            }
+        }
+        let text = Config::of(&name, &svg, &measure, &look, &services, &net).write();
         if let Err(e) = std::fs::write(out, &text) {
             eprintln!("cannot write {out}: {e}");
             return ExitCode::FAILURE;
@@ -210,6 +224,10 @@ fn scale(net: &Network, saved: Option<&Config>, args: &[String]) -> Scale {
 /// longer at each stop, and `--walk 90` lengthening the change — enough to see
 /// what each of the three does to a route without a browser.
 ///
+/// `--fare 2.5,0.3,min` prices every category the same way, which is enough to
+/// see what a tariff does to the options without a browser; the third part is
+/// the rule, `add` for a surcharge and `min` for a floor.
+///
 /// `--off tram`, repeatable, is the routing panel's switches: it takes a
 /// category out of the routing and leaves everything about it otherwise alone.
 fn seeded(net: &Network, saved: Option<&Config>, args: &[String]) -> Services {
@@ -241,6 +259,22 @@ fn seeded(net: &Network, saved: Option<&Config>, args: &[String]) -> Services {
     }
     if let Some(seconds) = number("--walk") {
         services.set_walk(seconds);
+    }
+    if let Some(spec) = args.iter().position(|a| a == "--fare").and_then(|i| args.get(i + 1)) {
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        let base = parts.first().and_then(|v| v.parse::<f64>().ok());
+        let per_km = parts.get(1).and_then(|v| v.parse::<f64>().ok());
+        match (base, per_km) {
+            (Some(base), Some(per_km)) => {
+                let added = parts.get(2).is_some_and(|rule| *rule == "add");
+                for at in 0..services.categories().len() {
+                    services.set_base_fare(at, base);
+                    services.set_fare_per_km(at, per_km);
+                    services.set_base_added(at, added);
+                }
+            }
+            _ => eprintln!("--fare wants <base>,<per-km>[,add|min], as in 2.5,0.3,min"),
+        }
     }
     // Matched by name the way --line is, since the categories are named after
     // the drawing and nobody should have to count them to switch one off.
@@ -563,6 +597,18 @@ fn route(
                 stands.join(", "),
                 clock(timing.walk),
             );
+            let tariffs: Vec<String> = services
+                .categories()
+                .iter()
+                .map(|c| {
+                    let rule = match c.fare.added {
+                        true => "+",
+                        false => "or",
+                    };
+                    format!("{}: ${:.2} {rule} ${:.2}/km", c.name, c.fare.base, c.fare.per_km)
+                })
+                .collect();
+            println!("  fares  {}", tariffs.join("   "));
             println!(
                 "  {} way{} worth offering:",
                 picks.len(),
@@ -616,13 +662,27 @@ fn option(timing: &Timing, scale: &Scale, services: &Services, n: usize, pick: &
     let net = timing.net();
     let journey = &pick.journey;
     println!(
-        "  [{n}] {:<22}{:>8}  {} stations, {} change(s), {:.1} km",
+        "  [{n}] {:<22}{:>8}  {:>7}  {} stations, {} change(s), {:.1} km",
         pick.merit.label(net),
         clock(journey.seconds),
+        format!("${:.2}", timing.fare(journey)),
         journey.stations(),
         journey.transfers(),
         scale.journey_km(net, journey),
     );
+    // What the fare is made of, since a base is paid per kind of service
+    // rather than per leg and the legs above cannot show it.
+    let charged: Vec<String> = timing
+        .fares(journey)
+        .into_iter()
+        .map(|(kind, money)| {
+            let name = services.categories().get(kind).map_or("?", |c| c.name.as_str());
+            format!("{name} ${money:.2}")
+        })
+        .collect();
+    if charged.len() > 1 {
+        println!("      fare: {}", charged.join(" + "));
+    }
     for (i, leg) in journey.legs.iter().enumerate() {
         // The stands are part of the leg's own clock, so they are said beside
         // it: on a line that stops every few hundred metres they are most of

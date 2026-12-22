@@ -1,9 +1,9 @@
 use headway_core::service::{
-    MAX_DWELL, MAX_HEADWAY, MAX_RATE, MAX_SPEED, MAX_WALK, MIN_DWELL, MIN_HEADWAY, MIN_RATE,
-    MIN_SPEED,
+    MAX_BASE_FARE, MAX_DWELL, MAX_FARE_PER_KM, MAX_HEADWAY, MAX_RATE, MAX_SPEED, MAX_WALK,
+    MIN_DWELL, MIN_HEADWAY, MIN_RATE, MIN_SPEED,
 };
 use headway_core::reach::{self, BAND_INK, BANDS};
-use headway_core::world::{self, MAX_LATITUDE};
+use headway_core::world::{self, BASEMAPS, DEFAULT_BASEMAP, MAX_LATITUDE};
 use headway_core::{
     config, fade, options, parse, root_inner_range, tag, trace, Anchor, Category, Choice, Config,
     LineId, Network, Scale, Services, Spread, StationId, Timing, ViewBox,
@@ -53,27 +53,64 @@ extern "C" {
     fn world_start(into: &str, lat: f64, lon: f64, zoom: f64, place: &js_sys::Function) -> String;
     #[wasm_bindgen(js_namespace = headwayWorld, js_name = data)]
     fn world_data(geojson: &str);
+    /// The basemap and the ink drawn over it.
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = theme)]
+    fn world_theme(look: &str);
     #[wasm_bindgen(js_namespace = headwayWorld, js_name = centre)]
     fn world_centre(lat: f64, lon: f64, shown: bool);
     #[wasm_bindgen(js_namespace = headwayWorld, js_name = frame)]
     fn world_frame(west: f64, south: f64, east: f64, north: f64);
     #[wasm_bindgen(js_namespace = headwayWorld, js_name = resize)]
     fn world_resize();
+    /// Whether there is a basemap at all yet.
+    #[wasm_bindgen(js_namespace = headwayWorld, js_name = running)]
+    fn world_running() -> bool;
 }
 
-/// Whether the basemap's code arrived at all.
+/// Every call this build makes into the shim. Checked before the first of
+/// them, because a call into something that is not there throws across the
+/// wasm boundary and takes the rest of the effect with it.
+const WORLD_CALLS: [&str; 6] = ["start", "theme", "data", "centre", "frame", "resize"];
+
+/// What the browser has of the basemap's code: all of it, an older copy of it,
+/// or none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shim {
+    /// Every function this build calls is there.
+    Whole,
+    /// The shim is there but is missing something this build needs, which
+    /// means the page is holding an older copy of it. Worth its own answer,
+    /// because the remedy is a reload and nothing else is.
+    Stale,
+    /// Nothing at all: a blocked script, or no connection the first time.
+    Missing,
+}
+
+/// Which of those three it is.
 ///
-/// It comes from a CDN, so it may not have: a blocked script or no connection
-/// leaves the page working and this view empty. Checked before every call,
-/// because calling into a namespace that is not there would throw across the
-/// wasm boundary and take the whole app down with it.
-fn world_there() -> bool {
+/// The names are checked rather than assumed. A page that has cached an older
+/// shim looks exactly like a working one until the first call it does not have
+/// — and that call threw from the middle of an effect, aborting the line after
+/// it, which is how one stale file came to look like three unrelated bugs.
+fn shim() -> Shim {
     let Some(win) = web_sys::window() else {
-        return false;
+        return Shim::Missing;
     };
-    js_sys::Reflect::get(&win, &JsValue::from_str("headwayWorld"))
-        .map(|found| found.is_object())
-        .unwrap_or(false)
+    let Ok(found) = js_sys::Reflect::get(&win, &JsValue::from_str("headwayWorld")) else {
+        return Shim::Missing;
+    };
+    if !found.is_object() {
+        return Shim::Missing;
+    }
+    let whole = WORLD_CALLS.iter().all(|name| {
+        js_sys::Reflect::get(&found, &JsValue::from_str(name))
+            .map(|call| call.is_function())
+            .unwrap_or(false)
+    });
+    match whole {
+        true => Shim::Whole,
+        false => Shim::Stale,
+    }
 }
 
 fn main() {
@@ -186,6 +223,11 @@ struct Routing {
     colours: Vec<String>,
     /// The journey drawn bold over the faded map.
     trace: String,
+    /// What it costs altogether, and what each kind of service charged for it.
+    /// Kept apart because a base fare is paid per category rather than per
+    /// leg, so no row of the itinerary can carry it.
+    fare: f64,
+    charges: Vec<(String, f64)>,
 }
 
 /// What the map is for at the moment.
@@ -288,6 +330,15 @@ fn routing(
         seconds: journey.seconds,
         colours,
         trace: trace(net, journey),
+        fare: timing.fare(journey),
+        charges: timing
+            .fares(journey)
+            .into_iter()
+            .map(|(kind, money)| {
+                let name = sorted.categories().get(kind).map_or(String::new(), |c| c.name.clone());
+                (name, money)
+            })
+            .collect(),
     }
 }
 
@@ -814,6 +865,14 @@ fn changes_text(transfers: usize) -> String {
     }
 }
 
+/// A fare, with its sign and always two places, because that is how money
+/// reads. The dollar is a stand-in rather than a claim about anybody's city:
+/// a fare needs to look like a fare at a glance, and a bare "16.55" beside a
+/// distance and a time does not.
+fn money_text(fare: f64) -> String {
+    format!("${:.2}", fare.max(0.0))
+}
+
 /// A journey as a transit app gives it: minutes, because nobody plans around
 /// the seconds.
 fn mins_text(s: f64) -> String {
@@ -902,12 +961,119 @@ fn CategorySwitches(
 /// Seeded from how the map draws its lines, so most maps open already sorted
 /// and the dragging is for the cases the drawing cannot express — a high-speed
 /// metro drawn like every other metro, say.
+/// What everything in the service settings does, for the info button.
+///
+/// Worth a panel of its own rather than more hint text: the numbers here are
+/// the ones that decide every time and every fare on the map, several of them
+/// interact, and two of them have a rule attached that cannot be guessed from
+/// a field label.
+#[component]
+fn ServiceHelp(open: RwSignal<bool>) -> impl IntoView {
+    // Clicks inside the card must not reach the backdrop, which closes it.
+    let stop = |ev: MouseEvent| ev.stop_propagation();
+    view! {
+        <Show when=move || open.get()>
+            <div class="sheet" on:click=move |_| open.set(false)>
+                <div class="sheet-card" on:click=stop>
+                    <div class="sheet-head">
+                        <span class="panel-title">"What these numbers do"</span>
+                        <button class="btn btn-quiet" on:click=move |_| open.set(false)>
+                            "Close"
+                        </button>
+                    </div>
+
+                    <p>
+                        "A Tennessine file says almost nothing about service. It says how a \
+                         line is "<em>"drawn"</em>" — plain, striped, dashed — which is a \
+                         decent first guess at metro, tram and commuter rail and no more \
+                         than a guess. Everything below is yours to set, and a category is \
+                         just a set of lines that share it. Drag a line onto another \
+                         category, or tap the line and then the category."
+                    </p>
+
+                    <h3>"How it moves"</h3>
+                    <p>
+                        <strong>"Top km/h, accel and brake"</strong>" decide how long a run \
+                         between two stops takes: speed up, run, slow down. On a short hop \
+                         there is no running at all — the train brakes the moment it stops \
+                         accelerating and never reaches its top speed — which is why how \
+                         far apart the stops are changes a journey far more than the top \
+                         speed on the tin does."
+                    </p>
+                    <p>
+                        <strong>"Seconds stood at each stop"</strong>" is paid at every stop \
+                         passed through along the way, and not at the one you get off at. \
+                         Where stops are a few hundred metres apart the stands add up to \
+                         more of the ride than the speed does."
+                    </p>
+                    <p>
+                        <strong>"Every min"</strong>" is how often it comes. Changing onto a \
+                         line costs the interchange walk and then "<em>"half"</em>" of it, \
+                         which is the average wait for turning up without consulting a \
+                         timetable. Waiting for the very first service is not counted: that \
+                         is what a departure board is for. A single line can run more or \
+                         less often than its category — type a figure beside its name."
+                    </p>
+
+                    <h3>"What it costs"</h3>
+                    <p>
+                        "Two numbers and a rule. "<strong>"Base fare"</strong>" is charged \
+                         for using this kind of service at all; "<strong>"fare per km"</strong>
+                        " is charged for the distance ridden on it. The tick box decides how \
+                         they meet:"
+                    </p>
+                    <ul>
+                        <li>
+                            <strong>"Ticked"</strong>" — base "<em>"plus"</em>" distance. A \
+                             boarding charge and then a rate, so a short hop is cheap and \
+                             every kilometre costs the same."
+                        </li>
+                        <li>
+                            <strong>"Unticked"</strong>" — whichever is "<em>"greater"</em>". \
+                             The base becomes a minimum fare: every ride costs at least \
+                             that much, and the distance only starts to matter once it \
+                             passes it."
+                        </li>
+                    </ul>
+                    <p>
+                        "A base of $4.00 at $0.20 a km, unticked: a 5 km ride costs $4.00, \
+                         so does a 15 km ride, and a 30 km ride costs $6.00. Ticked, the \
+                         same numbers give $5.00, $7.00 and $10.00. The unticked rule is \
+                         the one to \
+                         reach for when the point is to make a kind of service poor value \
+                         for short journeys — give a commuter line a high minimum fare and \
+                         it stays sensible for the long haul it was built for and a bad idea \
+                         for three stops, which is how such a line is usually priced."
+                    </p>
+                    <p>
+                        "The base is charged once per "<strong>"category"</strong>", not once \
+                         per journey and not once per boarding. Two metro trains either side \
+                         of a change are one metro fare; a metro and then a commuter train \
+                         are two fares. That is what lets one kind of service be dear \
+                         without making every change on the map expensive."
+                    </p>
+                    <p class="sheet-note">
+                        "The dollar sign is only so a fare looks like one: these are \
+                         whatever money your city spends, and what matters is the ratio \
+                         between two of them. When there is money to be saved, the routing \
+                         panel offers the cheapest way as an option of its own, and it is \
+                         allowed to be slower than the other options would be."
+                    </p>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
 #[component]
 fn ServicePanel(
     net: Arc<Network>,
     services: RwSignal<Services>,
     panel: RwSignal<Option<Panel>>,
 ) -> impl IntoView {
+    // The explainer, which is this panel's own business: nothing outside it
+    // needs to know whether it is open.
+    let help = RwSignal::new(false);
     // The line being dragged, and the category the pointer is over.
     let held = RwSignal::new(None::<LineId>);
     let over = RwSignal::new(None::<usize>);
@@ -931,8 +1097,14 @@ fn ServicePanel(
         <div class="panel">
             <div class="panel-head">
                 <span class="panel-title">"Service"</span>
+                <button class="info" title="What these numbers do"
+                        aria-label="What these numbers do"
+                        on:click=move |_| help.set(true)>"i"</button>
+                <span class="head-gap"></span>
                 <button class="btn btn-quiet" on:click=move |_| panel.set(None)>"Done"</button>
             </div>
+
+            <ServiceHelp open=help />
 
             <p class="panel-note">
                 "Every line runs at the speed of the category it is in, stands at a stop \
@@ -965,10 +1137,23 @@ fn ServicePanel(
                 let reach = move || {
                     services.with(|s| {
                         s.categories().get(at).map_or(String::new(), |c| {
+                            let fares = match c.fare.floor_until() {
+                                Some(km) => format!(
+                                    "Rides up to {} cost {}, and past that {} a km.",
+                                    km_text(km),
+                                    money_text(c.fare.base),
+                                    money_text(c.fare.per_km),
+                                ),
+                                None => format!(
+                                    "A 5 km ride costs {}, a 20 km ride {}.",
+                                    money_text(c.fare(5.0)),
+                                    money_text(c.fare(20.0)),
+                                ),
+                            };
                             format!(
                                 "Reaches {:.0} km/h in {}, {}. A 1 km hop takes {} and \
                                  then stands {}, and changing onto one costs {} on \
-                                 average.",
+                                 average. {fares}",
                                 c.top_speed,
                                 km_text(c.distance_to_top() / 1000.0),
                                 secs_text(c.time_to_top()),
@@ -1077,6 +1262,30 @@ fn ServicePanel(
                             // needs a sentence rather than a unit: where the
                             // stops are close together it moves a journey
                             // more than the top speed above it does.
+                            <label>"Base fare $"
+                                <input class="num" type="number" step="0.25" min="0"
+                                       max=MAX_BASE_FARE.to_string()
+                                       title="Charged once per journey for using this kind \
+                                              of service at all, however many times you \
+                                              board it."
+                                       prop:value=move || of(|c| c.fare.base)
+                                       on:change=move |ev| {
+                                           if let Ok(v) = event_target_value(&ev).parse() {
+                                               services.update(|s| s.set_base_fare(at, v));
+                                           }
+                                       } />
+                            </label>
+                            <label>"Fare $/km"
+                                <input class="num" type="number" step="0.05" min="0"
+                                       max=MAX_FARE_PER_KM.to_string()
+                                       title="Charged for each kilometre ridden on it."
+                                       prop:value=move || of(|c| c.fare.per_km)
+                                       on:change=move |ev| {
+                                           if let Ok(v) = event_target_value(&ev).parse() {
+                                               services.update(|s| s.set_fare_per_km(at, v));
+                                           }
+                                       } />
+                            </label>
                             <label class="wide">"Seconds stood at each stop"
                                 <input class="num" type="number" step="5"
                                        min=MIN_DWELL.to_string() max=MAX_DWELL.to_string()
@@ -1092,6 +1301,18 @@ fn ServicePanel(
                                        } />
                             </label>
                         </div>
+
+                        <label class="check" on:click=stop>
+                            <input type="checkbox"
+                                   prop:checked=move || {
+                                       services.with(|s| s.tariff(at).added)
+                                   }
+                                   on:change=move |ev| {
+                                       let on = event_target_checked(&ev);
+                                       services.update(|s| s.set_base_added(at, on));
+                                   } />
+                            <span>"Add the base fare to the distance fare"</span>
+                        </label>
 
                         <p class="cat-note">{reach}</p>
 
@@ -1233,7 +1454,18 @@ fn App() -> impl IntoView {
     // What the geographic view has to say for itself: a basemap that would not
     // load, or coordinates that were not coordinates.
     let geo_note = RwSignal::new(None::<String>);
+    // Which basemap it is drawn over. A property of the map rather than of the
+    // browser: an author picks what their line colours read best on.
+    let basemap = RwSignal::new(DEFAULT_BASEMAP.to_string());
+    // A tile template of the user's own, for the basemap that takes one. Kept
+    // while another basemap is showing, so switching away does not lose it.
+    let tiles = RwSignal::new(String::new());
     let typed = RwSignal::new(String::new());
+    // How many times the basemap has handed a position back: a click to place
+    // the city, or the pin being dropped somewhere new. Shown in the readout,
+    // because "the pin does nothing" has three possible causes and this tells
+    // them apart at a glance.
+    let drops = RwSignal::new(0usize);
     // Replaced the moment a map loads, since a scale only describes one map.
     let scale = RwSignal::new(Scale::from_points((0.0, 0.0), Vec::new()));
     // The graph's kilometre axis, which is a view of the profile rather than
@@ -1422,6 +1654,8 @@ fn App() -> impl IntoView {
                 services.set(Services::for_network(&network));
                 notice.set(None);
                 anchor.set(None);
+                basemap.set(DEFAULT_BASEMAP.to_string());
+                tiles.set(String::new());
             }
             Some(config) => {
                 let (kept, notes) = config.services(&network);
@@ -1434,6 +1668,14 @@ fn App() -> impl IntoView {
                 y_max.set(axis);
                 services.set(kept);
                 anchor.set(config.anchor);
+                // Whatever it names, even one this version has never heard of:
+                // `world::basemap` is the thing that falls back, so a file
+                // from a later version keeps its choice through a save here.
+                basemap.set(match config.basemap.is_empty() {
+                    true => DEFAULT_BASEMAP.to_string(),
+                    false => config.basemap,
+                });
+                tiles.set(config.tiles);
                 notice.set((!notes.is_empty()).then(|| notes.join(" · ")));
             }
         }
@@ -1453,12 +1695,17 @@ fn App() -> impl IntoView {
         let Some(held) = doc.get_untracked() else {
             return;
         };
+        let look = config::Look {
+            axis: Some(y_max.get_untracked()),
+            anchor: anchor.get_untracked(),
+            basemap: basemap.get_untracked(),
+            tiles: tiles.get_untracked(),
+        };
         let text = Config::of(
             &held.name,
             &held.svg,
             &scale.get_untracked(),
-            Some(y_max.get_untracked()),
-            anchor.get_untracked(),
+            &look,
             &services.get_untracked(),
             &held.net,
         )
@@ -1477,13 +1724,14 @@ fn App() -> impl IntoView {
         let measure = scale.get_untracked();
         let box_ =
             doc.with_untracked(|held| world::extent(&held.as_ref()?.net, &measure, &placed));
-        if let (Some((w, s, e, n)), true) = (box_, world_there()) {
+        if let (Some((w, s, e, n)), Shim::Whole) = (box_, shim()) {
             world_frame(w, s, e, n);
         }
     };
 
     // Puts the city down, wherever that is, and frames it the first time.
     let put = move |lat: f64, lon: f64| {
+        drops.update(|n| *n += 1);
         let first = anchor.with_untracked(Option::is_none);
         anchor.update(|held| match held.as_mut() {
             Some(had) => {
@@ -1544,13 +1792,24 @@ fn App() -> impl IntoView {
         if mode.get() != Mode::World || doc.with(Option::is_none) {
             return;
         }
-        if !world_there() {
-            geo_note.set(Some(
-                "The basemap could not be loaded. It is fetched from a CDN the first time \
-                 this view is opened, so it needs a connection then."
-                    .into(),
-            ));
-            return;
+        match shim() {
+            Shim::Whole => {}
+            Shim::Stale => {
+                geo_note.set(Some(
+                    "This page is running an older copy of its own map code. Reload it \
+                     (hold shift while you do, if a plain reload does not take)."
+                        .into(),
+                ));
+                return;
+            }
+            Shim::Missing => {
+                geo_note.set(Some(
+                    "The basemap could not be loaded. It is fetched from a CDN the first \
+                     time this view is opened, so it needs a connection then."
+                        .into(),
+                ));
+                return;
+            }
         }
         if !started.get_untracked() {
             let dropped = Closure::<dyn FnMut(f64, f64)>::new(put);
@@ -1559,6 +1818,12 @@ fn App() -> impl IntoView {
                 // Nowhere in particular, far enough out to find anywhere.
                 None => (20.0, 0.0, WORLD_ZOOM),
             };
+            // Handed over before the map is built, so the first frame is
+            // already the right colour rather than flashing the default.
+            world_theme(&world::theme_json(
+                world::basemap(&basemap.get_untracked()),
+                &tiles.get_untracked(),
+            ));
             let trouble = world_start(GLOBE, lat, lon, zoom, dropped.as_ref().unchecked_ref());
             // The basemap outlives every scope this could be dropped in, and
             // there is exactly one of these for the life of the page.
@@ -1574,6 +1839,7 @@ fn App() -> impl IntoView {
         }
         // A map built or left in a hidden box has no idea how big it is.
         world_resize();
+        world_theme(&world::theme_json(world::basemap(&basemap.get()), &tiles.get()));
         if let Some(text) = projected.get() {
             world_data(&text);
         }
@@ -1883,8 +2149,13 @@ fn App() -> impl IntoView {
                                                     <button class="choice" class:on=i == at
                                                             aria-pressed=(i == at).to_string()
                                                             on:click=move |_| chosen.set(i)>
-                                                        <span class="choice-time">
-                                                            {mins_text(o.seconds)}
+                                                        <span class="choice-when">
+                                                            <span class="choice-time">
+                                                                {mins_text(o.seconds)}
+                                                            </span>
+                                                            <span class="choice-fare">
+                                                                {money_text(o.fare)}
+                                                            </span>
                                                         </span>
                                                         <span class="choice-body">
                                                             <span class="choice-label">
@@ -1918,12 +2189,27 @@ fn App() -> impl IntoView {
                                             <p class="plan-time">{mins_text(shown.seconds)}</p>
                                         })}
                                         <p class="plan-note">{format!(
-                                            "{} · {} station{} · {}",
+                                            "{} · {} station{} · {} · {}",
                                             km_text(shown.km),
                                             shown.stations,
                                             if shown.stations == 1 { "" } else { "s" },
                                             changes_text(shown.transfers),
+                                            money_text(shown.fare),
                                         )}</p>
+                                        // What the fare is made of, when it is
+                                        // made of more than one thing: a base
+                                        // is charged once per kind of service,
+                                        // so no ride row below can show it.
+                                        {(shown.charges.len() > 1).then(|| view! {
+                                            <p class="plan-note">{
+                                                shown.charges.iter()
+                                                    .map(|(name, money)| {
+                                                        format!("{name} {}", money_text(*money))
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(" + ")
+                                            }</p>
+                                        })}
                                         {shown.rows.into_iter().map(|row| match row {
                                             Row::Ride {
                                                 line, colour, stations, km, seconds, every,
@@ -2054,6 +2340,62 @@ fn App() -> impl IntoView {
                     </div>
 
                     <div class="planner" class:hidden=move || mode.get() != Mode::World>
+                        <div class="row">
+                            <span class="row-label">"Basemap"</span>
+                            <select class="pick" aria-label="Basemap"
+                                    on:change=move |ev| {
+                                        basemap.set(event_target_value(&ev));
+                                    }>
+                                {BASEMAPS.iter().map(|look| view! {
+                                    <option value=look.id
+                                            selected=move || basemap.get() == look.id
+                                            title=look.note>
+                                        {look.name}
+                                    </option>
+                                }).collect_view()}
+                            </select>
+                        </div>
+                        // Only for the basemap that needs it, and said about
+                        // rather than left silent when it is no use.
+                        <Show when=move || world::basemap(&basemap.get()).is_custom()>
+                            <div class="row">
+                                <input class="place" type="text" spellcheck="false"
+                                       placeholder="https://tiles.example.com/{z}/{x}/{y}.png"
+                                       aria-label="Tile URL template"
+                                       prop:value=move || tiles.get()
+                                       on:change=move |ev| tiles.set(event_target_value(&ev)) />
+                            </div>
+                        </Show>
+                        <p class="cat-note">{move || {
+                            let want = basemap.get();
+                            let look = world::basemap(&want);
+                            // A file may name a basemap this version has not
+                            // got — an older one it dropped, or a newer one it
+                            // has never heard of. The id is kept so saving
+                            // does not destroy the choice, so the only thing
+                            // left to do is say what is being drawn instead.
+                            if !BASEMAPS.iter().any(|known| known.id == want) {
+                                return format!(
+                                    "This map asks for a basemap called {want:?}, which this \
+                                     version has not got, so it is drawn {}. Pick one to \
+                                     replace it.",
+                                    look.name.to_lowercase(),
+                                );
+                            }
+                            match look.is_custom() {
+                                false => look.note.to_string(),
+                                true => match world::usable_tiles(&tiles.get()) {
+                                    true => format!(
+                                        "Tiles from {}, credited in the corner as such.",
+                                        world::tile_host(&tiles.get()),
+                                    ),
+                                    false => "Paste a tile URL with {z}, {x} and {y} in it, \
+                                              over https. A key in the query string is fine; \
+                                              it is saved in the file with everything else."
+                                        .to_string(),
+                                },
+                            }
+                        }}</p>
                         {move || match anchor.get() {
                             None => view! {
                                 <p class="panel-note">
@@ -2182,6 +2524,31 @@ fn App() -> impl IntoView {
                         {move || geo_note.get().map(|note| view! {
                             <p class="plan-note">{note}</p>
                         })}
+                        // A standing readout. This one view leans on a
+                        // library, a tile server and a placement, and when
+                        // nothing appears it has never been obvious which of
+                        // the three is missing.
+                        <p class="plan-note">{move || {
+                            let drawn = projected.with(|held| {
+                                held.as_ref().map_or(0, |text| {
+                                    text.matches("\"type\":\"Feature\"").count()
+                                })
+                            });
+                            let at = match anchor.get() {
+                                Some(had) => format!("{:.4}, {:.4}", had.lat(), had.lon()),
+                                None => "not placed yet".to_string(),
+                            };
+                            format!(
+                                "{} \u{b7} {at} \u{b7} {drawn} drawn \u{b7} {} drop(s) \u{b7} \
+                                 basemap {}",
+                                basemap.get(),
+                                drops.get(),
+                                match world_running() {
+                                    true => "running",
+                                    false => "not started",
+                                },
+                            )
+                        }}</p>
                     </div>
                 </div>
             }
@@ -2394,6 +2761,8 @@ mod tests {
             seconds,
             colours: Vec::new(),
             trace: String::new(),
+            fare: 0.0,
+            charges: Vec::new(),
         };
         let plan = Plan {
             options: vec![one("Fastest", 600.0), one("Fewest changes", 800.0)],

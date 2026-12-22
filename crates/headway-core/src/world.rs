@@ -59,6 +59,285 @@ pub const MAX_LATITUDE: f64 = 84.0;
 /// projected segment follows is drawn as finely as it is measured.
 const SAMPLE: f64 = 0.25;
 
+/// A basemap to draw the city over, and how the city has to be drawn to read
+/// over it.
+///
+/// The second half of that is the point. Swapping tiles alone does not fix
+/// contrast: the white casing that makes a coloured line stand out on a pale
+/// basemap is the very thing that smears it on a dark one, and a station drawn
+/// as a white dot with a dark ring has to become a dark dot with a pale ring.
+/// So a theme carries the overlay's ink as well as the tiles, and the two are
+/// changed together or not at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Basemap {
+    /// What a saved file calls it. Never changes once published.
+    pub id: &'static str,
+    /// What the picker calls it.
+    pub name: &'static str,
+    /// One line on what it is for, since "Positron" tells nobody anything.
+    pub note: &'static str,
+    /// Tile template, or empty for no basemap at all.
+    pub tiles: &'static str,
+    /// Whose work it is. Shown by the map itself, not by us, so that restyling
+    /// cannot lose it.
+    pub credit: &'static str,
+    pub max_zoom: u32,
+    /// How much of the basemap's own colour to take out of it, −1 to 1. A
+    /// busy, saturated basemap competes with the lines drawn over it, and a
+    /// line's colour is the one thing on this map that carries meaning.
+    pub saturation: f64,
+    pub brightness_min: f64,
+    pub brightness_max: f64,
+    pub contrast: f64,
+    pub opacity: f64,
+    /// Drawn under the coloured track, to lift it off whatever is beneath.
+    pub casing: &'static str,
+    pub stop_fill: &'static str,
+    pub stop_ring: &'static str,
+    /// Behind the tiles, and all there is without them.
+    pub backdrop: &'static str,
+    pub dark: bool,
+}
+
+/// Credit lines. Every basemap here is OpenStreetMap's own tiles, toned by the
+/// browser rather than by a different renderer, so there is one credit to give
+/// and the tile host never changes.
+const OSM_CREDIT: &str =
+    "\u{a9} <a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\" \
+     rel=\"noopener\">OpenStreetMap</a> contributors";
+
+/// Pale ink, for a basemap you can read dark letters on.
+const LIGHT: (&str, &str, &str, &str) = ("#ffffff", "#ffffff", "#1b1b1f", "#f4f4f7");
+/// And the other way round.
+const DARK: (&str, &str, &str, &str) = ("#0e1016", "#0e1016", "#e8ecf4", "#0b0d12");
+
+/// OpenStreetMap's standard tiles, which need no key and no account.
+const OSM_TILES: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+
+/// The id of the one basemap whose tiles come from the user rather than from
+/// this table.
+pub const CUSTOM_BASEMAP: &str = "custom";
+
+/// The basemaps on offer, the first being the default.
+///
+/// All but two of them are the *same tiles* — OpenStreetMap's own — put
+/// through different treatment in the browser: stripped of their colour,
+/// lifted towards white or pushed down towards black. That is deliberate, and
+/// it is the second thing this module learned the hard way. A renderer that
+/// hands out pretty grey basemaps is a renderer that can start asking for an
+/// API key, and when it does, every theme pointing at it dies at once. Tiles
+/// nobody has to sign up for, toned where we control the toning, cannot be
+/// withdrawn. The look is a shade plainer than a purpose-built grey basemap
+/// and it keeps working.
+pub const BASEMAPS: [Basemap; 6] = [
+    Basemap {
+        id: "muted",
+        name: "Muted",
+        note: "Washed out to a pale grey, so the lines carry all the colour",
+        tiles: OSM_TILES,
+        credit: OSM_CREDIT,
+        max_zoom: 19,
+        // No colour left in it at all, and the blacks lifted well off black so
+        // that even a dark line reads against it.
+        saturation: -1.0,
+        brightness_min: 0.42,
+        brightness_max: 1.0,
+        contrast: -0.2,
+        opacity: 0.85,
+        casing: LIGHT.0,
+        stop_fill: LIGHT.1,
+        stop_ring: LIGHT.2,
+        backdrop: LIGHT.3,
+        dark: false,
+    },
+    Basemap {
+        id: "grey",
+        name: "Grey",
+        note: "Every detail of the map, with none of its colour",
+        tiles: OSM_TILES,
+        credit: OSM_CREDIT,
+        max_zoom: 19,
+        saturation: -1.0,
+        brightness_min: 0.1,
+        brightness_max: 1.0,
+        contrast: 0.0,
+        opacity: 1.0,
+        casing: LIGHT.0,
+        stop_fill: LIGHT.1,
+        stop_ring: LIGHT.2,
+        backdrop: LIGHT.3,
+        dark: false,
+    },
+    Basemap {
+        id: "dark",
+        name: "Dark",
+        note: "Dimmed right down, which is what makes bright lines glow",
+        tiles: OSM_TILES,
+        credit: OSM_CREDIT,
+        max_zoom: 19,
+        saturation: -1.0,
+        brightness_min: 0.0,
+        brightness_max: 0.34,
+        contrast: 0.15,
+        opacity: 1.0,
+        casing: DARK.0,
+        stop_fill: DARK.1,
+        stop_ring: DARK.2,
+        backdrop: DARK.3,
+        dark: true,
+    },
+    Basemap {
+        id: "osm",
+        name: "OpenStreetMap",
+        note: "As OpenStreetMap draws it, barely touched",
+        tiles: OSM_TILES,
+        credit: OSM_CREDIT,
+        max_zoom: 19,
+        saturation: -0.1,
+        brightness_min: 0.0,
+        brightness_max: 1.0,
+        contrast: 0.0,
+        opacity: 1.0,
+        casing: LIGHT.0,
+        stop_fill: LIGHT.1,
+        stop_ring: LIGHT.2,
+        backdrop: LIGHT.3,
+        dark: false,
+    },
+    Basemap {
+        id: CUSTOM_BASEMAP,
+        name: "Custom tiles",
+        note: "Any tile server you like, key and all",
+        // Supplied by whoever is looking at the map; see `theme_json`.
+        tiles: "",
+        credit: "",
+        max_zoom: 19,
+        saturation: 0.0,
+        brightness_min: 0.0,
+        brightness_max: 1.0,
+        contrast: 0.0,
+        opacity: 1.0,
+        casing: LIGHT.0,
+        stop_fill: LIGHT.1,
+        stop_ring: LIGHT.2,
+        backdrop: LIGHT.3,
+        dark: false,
+    },
+    Basemap {
+        id: "plain",
+        name: "No basemap",
+        note: "Just the city, with nothing behind it and nothing to fetch",
+        tiles: "",
+        credit: "",
+        max_zoom: 19,
+        saturation: 0.0,
+        brightness_min: 0.0,
+        brightness_max: 1.0,
+        contrast: 0.0,
+        opacity: 1.0,
+        casing: LIGHT.0,
+        stop_fill: LIGHT.1,
+        stop_ring: LIGHT.2,
+        backdrop: LIGHT.3,
+        dark: false,
+    },
+];
+
+/// What a map gets before anybody chooses: the muted one, because a schematic's
+/// colours are its meaning and a basemap's are not.
+pub const DEFAULT_BASEMAP: &str = "muted";
+
+/// The basemap a saved id names, or the default when it names none we know.
+/// Forgiving on purpose: a file from a later version may well pick a basemap
+/// this one has never heard of, and that is no reason not to open it.
+pub fn basemap(id: &str) -> &'static Basemap {
+    BASEMAPS.iter().find(|look| look.id == id).unwrap_or(&BASEMAPS[0])
+}
+
+/// Whether a tile template is one a browser could actually fetch from.
+///
+/// Three things have to hold, and a typo in any of them is a blank screen with
+/// nothing to say for itself: it is https, and it has the three placeholders
+/// MapLibre fills in. Anything else is refused before it reaches the map, so
+/// the panel can say what is wrong while there is still something to fix.
+pub fn usable_tiles(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.contains("{z}")
+        && url.contains("{x}")
+        && url.contains("{y}")
+}
+
+/// The host a URL names, which is who gets the credit for tiles somebody
+/// pasted in. Empty when there is no host to be found.
+pub fn tile_host(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Everything the browser needs to draw a basemap, as JSON.
+///
+/// `tiles` is only consulted for [`CUSTOM_BASEMAP`], where it is the template
+/// the user pasted in; the credit then names its host, because tiles somebody
+/// else serves are tiles somebody else is owed a mention for. An unusable
+/// template comes out as no basemap at all rather than as a broken one.
+pub fn theme_json(look: &Basemap, tiles: &str) -> String {
+    let own = look.id != CUSTOM_BASEMAP;
+    let (tiles, credit) = match own {
+        true => (look.tiles.to_string(), look.credit.to_string()),
+        false => match usable_tiles(tiles) {
+            true => (tiles.to_string(), format!("Tiles from {}", tile_host(tiles))),
+            false => (String::new(), String::new()),
+        },
+    };
+    look.json_with(&tiles, &credit)
+}
+
+impl Basemap {
+    /// Whether it draws tiles of its own. False for the custom one, whose
+    /// tiles are not this table's to know, and for the plain one, which has
+    /// none by design.
+    pub fn fetches(&self) -> bool {
+        !self.tiles.is_empty()
+    }
+
+    /// Whether its tiles are somebody else's to supply.
+    pub fn is_custom(&self) -> bool {
+        self.id == CUSTOM_BASEMAP
+    }
+
+    /// Everything the browser needs to draw it, as JSON.
+    ///
+    /// Handed across as text for the same reason the projected network is: the
+    /// values are decided here, in one table, and the other side only draws
+    /// what it is given.
+    pub fn json(&self) -> String {
+        self.json_with(self.tiles, self.credit)
+    }
+
+    /// The same, with the tiles and credit said explicitly, for the basemap
+    /// whose tiles come from outside this table.
+    pub fn json_with(&self, tiles: &str, credit: &str) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"id\":{}", quoted(self.id)));
+        out.push_str(&format!(",\"tiles\":{}", quoted(tiles)));
+        out.push_str(&format!(",\"credit\":{}", quoted(credit)));
+        out.push_str(&format!(",\"maxZoom\":{}", self.max_zoom));
+        out.push_str(&format!(",\"saturation\":{}", trimmed(self.saturation)));
+        out.push_str(&format!(",\"brightnessMin\":{}", trimmed(self.brightness_min)));
+        out.push_str(&format!(",\"brightnessMax\":{}", trimmed(self.brightness_max)));
+        out.push_str(&format!(",\"contrast\":{}", trimmed(self.contrast)));
+        out.push_str(&format!(",\"opacity\":{}", trimmed(self.opacity)));
+        out.push_str(&format!(",\"casing\":{}", quoted(self.casing)));
+        out.push_str(&format!(",\"stopFill\":{}", quoted(self.stop_fill)));
+        out.push_str(&format!(",\"stopRing\":{}", quoted(self.stop_ring)));
+        out.push_str(&format!(",\"backdrop\":{}", quoted(self.backdrop)));
+        out.push_str(&format!(",\"dark\":{}", self.dark));
+        out.push('}');
+        out
+    }
+}
+
 /// Where a map's centre sits on Earth, and which way the map is turned.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Anchor {
@@ -752,5 +1031,189 @@ newline"]"#,
         ] {
             assert!(!valid(bad), "should be refused: {bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod basemap_tests {
+    use super::*;
+
+    /// How light a colour is, 0 to 1, for checking that a theme's ink answers
+    /// its basemap rather than disappearing into it.
+    fn brightness(hex: &str) -> f64 {
+        let hex = hex.trim_start_matches('#');
+        assert_eq!(hex.len(), 6, "not a colour: {hex}");
+        let part = |at: usize| {
+            u8::from_str_radix(&hex[at..at + 2], 16).expect("two hex digits") as f64 / 255.0
+        };
+        // Rec. 601 luma, which is close enough to say dark from light.
+        0.299 * part(0) + 0.587 * part(2) + 0.114 * part(4)
+    }
+
+    #[test]
+    fn every_basemap_is_one_a_browser_could_actually_draw() {
+        let mut seen: Vec<&str> = Vec::new();
+        for look in &BASEMAPS {
+            assert!(!look.id.is_empty() && !look.name.is_empty(), "{}", look.id);
+            assert!(!look.note.is_empty(), "{} says nothing for itself", look.id);
+            assert!(!seen.contains(&look.id), "two basemaps called {}", look.id);
+            seen.push(look.id);
+
+            match look.fetches() {
+                // A tile template the browser can fill in, and a credit for
+                // whoever drew it. Both or neither.
+                true => {
+                    assert!(usable_tiles(look.tiles), "{} could not be fetched", look.id);
+                    assert!(look.credit.contains("OpenStreetMap"), "{} owes a credit", look.id);
+                    // Every one of them is OpenStreetMap's own, toned here
+                    // rather than rendered elsewhere: a renderer that hands
+                    // out basemaps can start asking for a key, and did.
+                    assert!(
+                        look.tiles.contains("tile.openstreetmap.org"),
+                        "{} leans on a tile host that could be taken away",
+                        look.id,
+                    );
+                }
+                false => {
+                    assert!(look.credit.is_empty(), "{} credits nobody for nothing", look.id);
+                }
+            }
+
+            assert!((-1.0..=1.0).contains(&look.saturation), "{}", look.id);
+            assert!((0.0..=1.0).contains(&look.opacity), "{}", look.id);
+            assert!(look.brightness_min <= look.brightness_max, "{}", look.id);
+            assert!((1..=22).contains(&look.max_zoom), "{}", look.id);
+        }
+    }
+
+    #[test]
+    fn a_dark_basemap_gets_dark_ink_and_a_pale_one_pale() {
+        // The whole reason a theme is more than a tile URL: the casing under a
+        // coloured line has to be the opposite of what is behind it, or it
+        // smears the line instead of lifting it.
+        for look in &BASEMAPS {
+            let (casing, ring, back) =
+                (brightness(look.casing), brightness(look.stop_ring), brightness(look.backdrop));
+            match look.dark {
+                true => {
+                    assert!(casing < 0.25, "{} casing is too pale at {casing}", look.id);
+                    assert!(ring > 0.7, "{} station rings vanish at {ring}", look.id);
+                    assert!(back < 0.25, "{} backdrop is too pale", look.id);
+                }
+                false => {
+                    assert!(casing > 0.75, "{} casing is too dark at {casing}", look.id);
+                    assert!(ring < 0.3, "{} station rings vanish at {ring}", look.id);
+                    assert!(back > 0.75, "{} backdrop is too dark", look.id);
+                }
+            }
+            // And the ring always stands apart from what the dot is filled
+            // with, whichever way round the theme is.
+            assert!(
+                (brightness(look.stop_fill) - ring).abs() > 0.4,
+                "{} draws a station you cannot see",
+                look.id,
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_is_one_of_them_and_the_first_of_them() {
+        assert_eq!(BASEMAPS[0].id, DEFAULT_BASEMAP, "the fallback is the default");
+        assert_eq!(basemap(DEFAULT_BASEMAP).id, DEFAULT_BASEMAP);
+        // Anything we do not know falls back rather than failing: a file from
+        // a later version may name a basemap this one has never heard of.
+        assert_eq!(basemap("no-such-thing").id, DEFAULT_BASEMAP);
+        assert_eq!(basemap("").id, DEFAULT_BASEMAP);
+        // The one that needs nothing from the network is on the list, because
+        // it is what a blocked or dead tile server leaves you with.
+        assert!(BASEMAPS.iter().any(|look| !look.fetches()), "no offline basemap");
+        assert!(BASEMAPS.iter().filter(|look| look.dark).count() >= 1, "no dark basemap");
+        // And so is the one that takes tiles from whoever is looking, which is
+        // the way out if every keyless host in the world starts charging.
+        assert_eq!(BASEMAPS.iter().filter(|look| look.is_custom()).count(), 1);
+    }
+
+    #[test]
+    fn tiles_somebody_pasted_in_are_checked_before_they_are_drawn() {
+        assert!(usable_tiles("https://tiles.example.com/{z}/{x}/{y}.png"));
+        assert!(usable_tiles("https://a.example.com/v1/{z}/{x}/{y}@2x.png?key=abc123"));
+        // Every way a pasted template can be no use, each of which would
+        // otherwise be a blank screen with nothing to say for itself.
+        for bad in [
+            "",
+            "tiles.example.com/{z}/{x}/{y}.png",
+            "http://tiles.example.com/{z}/{x}/{y}.png",
+            "https://tiles.example.com/{z}/{x}.png",
+            "https://tiles.example.com/tiles.png",
+            "https://tiles.example.com/{zoom}/{x}/{y}.png",
+        ] {
+            assert!(!usable_tiles(bad), "should be refused: {bad:?}");
+        }
+
+        // Whoever serves the tiles gets the credit for them.
+        assert_eq!(tile_host("https://tiles.example.com/{z}/{x}/{y}.png"), "tiles.example.com");
+        assert_eq!(tile_host("https://a.b.example.com/x?key=1"), "a.b.example.com");
+        assert_eq!(tile_host("https://only.host"), "only.host");
+        assert_eq!(tile_host(""), "");
+
+        let custom = BASEMAPS.iter().find(|look| look.is_custom()).expect("the custom one");
+        let good = theme_json(custom, "https://tiles.example.com/{z}/{x}/{y}.png?key=k");
+        assert!(good.contains("tiles.example.com/{z}/{x}/{y}.png?key=k"));
+        assert!(good.contains("Tiles from tiles.example.com"), "{good}");
+        assert!(valid_json(&good));
+        // Nonsense comes out as no basemap rather than as a broken one.
+        let bad = theme_json(custom, "not a url");
+        assert!(bad.contains("\"tiles\":\"\""), "{bad}");
+        assert!(bad.contains("\"credit\":\"\""), "{bad}");
+        assert!(valid_json(&bad));
+        // And a basemap of our own ignores it either way.
+        let ours = theme_json(&BASEMAPS[0], "https://elsewhere.example/{z}/{x}/{y}.png");
+        assert!(ours.contains("tile.openstreetmap.org"), "{ours}");
+        assert_eq!(ours, BASEMAPS[0].json());
+    }
+
+    #[test]
+    fn a_basemap_crosses_to_the_browser_as_valid_json() {
+        for look in &BASEMAPS {
+            let doc = look.json();
+            assert!(valid_json(&doc), "{}: {doc}", look.id);
+            assert!(!doc.contains("cartocdn"), "{} still points at a keyed host", look.id);
+            assert!(doc.contains(&format!("\"id\":\"{}\"", look.id)));
+            // The credit carries markup, which has to survive being a string.
+            if look.fetches() {
+                assert!(doc.contains("OpenStreetMap"), "{}", look.id);
+                assert!(!doc.contains("\n"), "{} wrote a raw newline", look.id);
+            }
+        }
+    }
+
+    /// Enough of a JSON parser to prove a document is one. The full one lives
+    /// in this module's other test block; this is the same idea, just the part
+    /// that an object of flat values needs.
+    fn valid_json(text: &str) -> bool {
+        let b = text.as_bytes();
+        if b.first() != Some(&b'{') || b.last() != Some(&b'}') {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for c in b {
+            match (in_string, escaped, c) {
+                (true, true, _) => escaped = false,
+                (true, false, b'\\') => escaped = true,
+                (true, false, b'"') => in_string = false,
+                (true, false, 0..=0x1f) => return false,
+                (true, false, _) => {}
+                (false, _, b'"') => in_string = true,
+                (false, _, b'{') => depth += 1,
+                (false, _, b'}') => depth -= 1,
+                (false, _, _) => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        depth == 0 && !in_string
     }
 }

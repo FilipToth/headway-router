@@ -24,10 +24,12 @@
 //! centre -12.5 -15.5
 //! axis 150
 //! anchor 51.5074 -0.1278 18
+//! basemap muted
+//! tiles "https://tiles.example.com/{z}/{x}/{y}.png?key=..."
 //! walk 60
 //! profile 0:0 13.6:4.1 27.2:9.6 40.8:17.9
-//! category "Metro" 80 1 1.2 5 on 30
-//! category "Commuter rail" 140 0.7 0.9 20 off 45
+//! category "Metro" 80 1 1.2 5 on 30 2 0.2 min
+//! category "Commuter rail" 140 0.7 0.9 20 off 45 3.5 0.3 min
 //! line 0 0 - "Line 1"
 //! line 1 1 7.5 "Commuter D"
 //! svg
@@ -48,7 +50,7 @@
 
 use crate::network::{Mode, Network};
 use crate::scale::Scale;
-use crate::service::{Services, DEFAULT_DWELL};
+use crate::service::{Services, Tariff, DEFAULT_BASE_FARE, DEFAULT_DWELL, DEFAULT_FARE_PER_KM};
 use crate::world::Anchor;
 use std::fmt;
 
@@ -73,6 +75,7 @@ struct Kind {
     headway: f64,
     allowed: bool,
     dwell: f64,
+    fare: Tariff,
 }
 
 /// A saved line: where it sat in the map's legend, what it was called there,
@@ -103,9 +106,34 @@ pub struct Config {
     /// Where the map sits on Earth, for the geographic view. `None` for a map
     /// nobody has placed yet, which is every map until somebody does.
     pub anchor: Option<Anchor>,
+    /// Which basemap the geographic view draws it over, by id. A choice about
+    /// this map rather than about this browser: an author picks the basemap
+    /// their line colours read best on, and that travels with the map.
+    pub basemap: String,
+    /// The tile template for a basemap of the user's own, if they gave one.
+    pub tiles: String,
     walk: f64,
     categories: Vec<Kind>,
     lines: Vec<Which>,
+}
+
+/// How a map is being looked at, as against what it is.
+///
+/// Three things that are neither the map nor the service running on it: the
+/// kilometre axis the profile graph is framed against, where the city sits on
+/// Earth, and which basemap it is drawn over. They travel together because
+/// they are saved together, and a map opens perfectly well without any of
+/// them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Look {
+    pub axis: Option<f64>,
+    pub anchor: Option<Anchor>,
+    /// A basemap id, or empty for whichever is the default.
+    pub basemap: String,
+    /// A tile template, for the basemap that takes one from the user. Kept
+    /// even while another basemap is showing, so switching away and back does
+    /// not lose what somebody typed.
+    pub tiles: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +173,7 @@ impl Config {
         name: &str,
         svg: &str,
         scale: &Scale,
-        axis: Option<f64>,
-        anchor: Option<Anchor>,
+        look: &Look,
         services: &Services,
         net: &Network,
     ) -> Self {
@@ -162,6 +189,7 @@ impl Config {
                 headway: c.headway,
                 allowed: services.allows(at),
                 dwell: c.dwell,
+                fare: c.fare,
             })
             .collect();
         // Every line, not only the ones that were moved: a file that says
@@ -181,8 +209,10 @@ impl Config {
             name: name.to_string(),
             svg: svg.to_string(),
             scale: scale.clone(),
-            axis,
-            anchor,
+            axis: look.axis,
+            anchor: look.anchor,
+            basemap: look.basemap.clone(),
+            tiles: look.tiles.clone(),
             walk: services.walk(),
             categories,
             lines,
@@ -195,6 +225,12 @@ impl Config {
         out.push_str(&format!("centre {} {}\n", self.scale.centre.0, self.scale.centre.1));
         if let Some(axis) = self.axis {
             out.push_str(&format!("axis {axis}\n"));
+        }
+        if !self.basemap.is_empty() {
+            out.push_str(&format!("basemap {}\n", quoted(&self.basemap)));
+        }
+        if !self.tiles.is_empty() {
+            out.push_str(&format!("tiles {}\n", quoted(&self.tiles)));
         }
         if let Some(anchor) = self.anchor {
             out.push_str(&format!(
@@ -210,7 +246,7 @@ impl Config {
         out.push_str(&format!("profile {}\n", profile.join(" ")));
         for kind in &self.categories {
             out.push_str(&format!(
-                "category {} {} {} {} {} {} {}\n",
+                "category {} {} {} {} {} {} {} {} {} {}\n",
                 quoted(&kind.name),
                 kind.top_speed,
                 kind.accel,
@@ -221,6 +257,15 @@ impl Config {
                     false => "off",
                 },
                 kind.dwell,
+                kind.fare.base,
+                kind.fare.per_km,
+                // A word rather than a flag, because "min" and "add" are what
+                // the two rules do and nobody reading the file should have to
+                // remember which way round a true means.
+                match kind.fare.added {
+                    true => "add",
+                    false => "min",
+                },
             ));
         }
         for which in &self.lines {
@@ -239,6 +284,17 @@ impl Config {
         out.push('\n');
         out.push_str(&self.svg);
         out
+    }
+
+    /// How this map is being looked at, for handing straight back to
+    /// [`Self::of`] when it is saved again.
+    pub fn look(&self) -> Look {
+        Look {
+            axis: self.axis,
+            anchor: self.anchor,
+            basemap: self.basemap.clone(),
+            tiles: self.tiles.clone(),
+        }
     }
 
     /// Whether a file looks like one of ours, for telling a saved file from a
@@ -273,6 +329,8 @@ impl Config {
         let mut centre = (0.0, 0.0);
         let mut axis = None;
         let mut anchor = None;
+        let mut basemap = String::new();
+        let mut tiles = String::new();
         let mut walk = crate::service::DEFAULT_WALK;
         let mut points: Vec<(f64, f64)> = Vec::new();
         let mut categories: Vec<Kind> = Vec::new();
@@ -301,6 +359,11 @@ impl Config {
                     }
                 }
                 "axis" => axis = rest.first().and_then(|v| v.parse::<f64>().ok()),
+                // Kept as written rather than checked against the basemaps
+                // this version knows: an id from a later one is no reason to
+                // refuse the file, and `world::basemap` falls back by itself.
+                "basemap" => basemap = rest.first().cloned().unwrap_or_default(),
+                "tiles" => tiles = rest.first().cloned().unwrap_or_default(),
                 // All three or none of it: half a placement is not a place,
                 // and a bearing on its own has nothing to turn.
                 "anchor" => {
@@ -348,6 +411,8 @@ impl Config {
             scale: Scale::from_points(centre, points),
             axis,
             anchor,
+            basemap,
+            tiles,
             walk,
             categories,
             lines,
@@ -425,6 +490,9 @@ fn settle(services: &mut Services, at: usize, kind: &Kind) {
     services.set_headway(at, kind.headway);
     services.set_allowed(at, kind.allowed);
     services.set_dwell(at, kind.dwell);
+    services.set_base_fare(at, kind.fare.base);
+    services.set_fare_per_km(at, kind.fare.per_km);
+    services.set_base_added(at, kind.fare.added);
 }
 
 fn kind(words: &[String]) -> Option<Kind> {
@@ -439,6 +507,13 @@ fn kind(words: &[String]) -> Option<Kind> {
         // to say: everything usable, and the same stand everywhere.
         allowed: words.get(5).map(|v| v != "off").unwrap_or(true),
         dwell: words.get(6).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DWELL),
+        fare: Tariff {
+            base: words.get(7).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_BASE_FARE),
+            per_km: words.get(8).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_FARE_PER_KM),
+            // A file from before fares is a map nobody priced, and a floor is
+            // what an unpriced map gets when it is loaded fresh.
+            added: words.get(9).map(|v| v == "add").unwrap_or(false),
+        },
     })
 }
 
@@ -511,6 +586,7 @@ fn words(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world;
     use crate::service::{MAX_SPEED, MIN_RATE};
     use crate::{parse, LineId};
 
@@ -545,6 +621,27 @@ mod tests {
         parse(MAP).expect("fixture parses")
     }
 
+    /// A basemap that is not the default, so a round trip that fell back to it
+    /// could not pass.
+    fn themed() -> &'static str {
+        world::BASEMAPS
+            .iter()
+            .map(|look| look.id)
+            .find(|id| *id != world::DEFAULT_BASEMAP)
+            .expect("more than one basemap")
+    }
+
+    /// Everything about how a map is looked at, set to nothing like what it
+    /// starts as, so a round trip that quietly fell back could not pass.
+    fn seen() -> Look {
+        Look {
+            axis: Some(150.0),
+            anchor: placed(),
+            basemap: themed().to_string(),
+            tiles: "https://tiles.example.com/{z}/{x}/{y}.png?key=abc".to_string(),
+        }
+    }
+
     /// A placement nothing like the default one, which is no placement at all.
     fn placed() -> Option<Anchor> {
         Anchor::new(-33.8688, 151.2093, 42.5)
@@ -561,9 +658,14 @@ mod tests {
         services.set_brake(0, 1.6);
         services.set_headway(0, 2.5);
         services.set_dwell(0, 24.0);
+        services.set_base_fare(0, 6.25);
+        services.set_fare_per_km(0, 0.35);
+        services.set_base_added(0, true);
         let express = services.add("Express \"fast\" rail");
         services.set_top_speed(express, 180.0);
         services.set_dwell(express, 75.0);
+        services.set_base_fare(express, 12.5);
+        services.set_fare_per_km(express, 0.9);
         services.set_allowed(express, false);
         services.assign(LineId(2), express);
         services.set_own_headway(LineId(1), Some(7.5));
@@ -576,12 +678,14 @@ mod tests {
         let net = net();
         let (scale, services) = fiddled(&net);
         let written =
-            Config::of("muvit.svg", MAP, &scale, Some(150.0), placed(), &services, &net).write();
+            Config::of("muvit.svg", MAP, &scale, &seen(), &services, &net).write();
 
         let read = Config::read(&written).expect("our own file reads");
         assert_eq!(read.name, "muvit.svg");
         assert_eq!(read.axis, Some(150.0));
         assert_eq!(read.anchor, placed(), "where on Earth it was put, and its bearing");
+        assert_eq!(read.basemap, themed(), "and what it was drawn over");
+        assert_eq!(read.tiles, seen().tiles, "including tiles of somebody's own");
         assert_eq!(read.scale, scale, "centre and profile both");
         assert_eq!(read.svg, MAP, "the map byte for byte");
 
@@ -599,12 +703,35 @@ mod tests {
         // would drift a little from the last.
         let net = net();
         let (scale, services) = fiddled(&net);
-        let once = Config::of("m.svg", MAP, &scale, None, placed(), &services, &net).write();
+        // No axis, on purpose: what is not set must not appear, and must
+        // still not appear after a round trip through the reader.
+        let unframed = Look { axis: None, ..seen() };
+        let once = Config::of("m.svg", MAP, &scale, &unframed, &services, &net).write();
         let read = Config::read(&once).expect("reads");
         let (back, _) = read.services(&parse(&read.svg).expect("parses"));
-        let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, read.anchor, &back, &net).write();
+        let twice = Config::of(&read.name, &read.svg, &read.scale, &read.look(), &back, &net).write();
         assert_eq!(once, twice);
         assert!(!once.contains("axis"), "an axis nobody set is not written");
+        assert!(once.contains("basemap"), "but a basemap somebody chose is");
+    }
+
+    #[test]
+    fn a_file_that_names_no_basemap_gets_the_default_one() {
+        let net = net();
+        let (scale, services) = fiddled(&net);
+        let bare = Config::of("m.svg", MAP, &scale, &Look::default(), &services, &net).write();
+        assert!(!bare.contains("basemap"), "nothing written about one");
+        assert_eq!(Config::read(&bare).expect("reads").basemap, "");
+        // Which is the default once it reaches the table, and so is a name
+        // from a version that knew basemaps this one does not.
+        assert_eq!(world::basemap("").id, world::DEFAULT_BASEMAP);
+        let later = "headway 1\n\
+                     basemap \"hand-drawn-1890\"\n\
+                     category \"Metro\" 80 1 1.2 5 on 30 2 0.2 min\n\
+                     svg\n<svg/>";
+        let read = Config::read(later).expect("reads");
+        assert_eq!(read.basemap, "hand-drawn-1890", "kept as written");
+        assert_eq!(world::basemap(&read.basemap).id, world::DEFAULT_BASEMAP, "drawn as default");
     }
 
     #[test]
@@ -614,7 +741,7 @@ mod tests {
         // of Guinea, which is where nought and nought is.
         let net = net();
         let (scale, services) = fiddled(&net);
-        let written = Config::of("m.svg", MAP, &scale, None, None, &services, &net).write();
+        let written = Config::of("m.svg", MAP, &scale, &Look::default(), &services, &net).write();
         assert!(!written.contains("anchor"), "nothing written about a place");
         assert_eq!(Config::read(&written).expect("reads").anchor, None);
 
@@ -646,7 +773,7 @@ mod tests {
         let mut services = Services::for_network(&net);
         services.rename(0, r#"He said "go\now""#);
         let scale = Scale::for_network(&net);
-        let written = Config::of("odd \"name\".svg", MAP, &scale, None, None, &services, &net).write();
+        let written = Config::of("odd \"name\".svg", MAP, &scale, &Look::default(), &services, &net).write();
         let read = Config::read(&written).expect("reads");
         assert_eq!(read.name, "odd \"name\".svg");
         let (back, notes) = read.services(&net);
@@ -655,7 +782,7 @@ mod tests {
         // And a name cannot smuggle in a line of its own.
         let mut sneaky = Services::for_network(&net);
         sneaky.rename(0, "Metro\nsvg\n<svg/>");
-        let written = Config::of("m.svg", MAP, &scale, None, None, &sneaky, &net).write();
+        let written = Config::of("m.svg", MAP, &scale, &Look::default(), &sneaky, &net).write();
         let read = Config::read(&written).expect("reads");
         assert_eq!(read.svg, MAP, "the map is still the map");
         assert_eq!(read.services(&net).0.categories()[0].name, "Metro\nsvg\n<svg/>");
@@ -707,8 +834,8 @@ mod tests {
         let text = "headway 1\n\
                     walk -40\n\
                     profile 10:4 nonsense 20:NaN 30:9\n\
-                    category \"Fast\" 9000 0 -2 0 on 4000\n\
-                    category \"Odd\" NaN NaN NaN NaN off NaN\n\
+                    category \"Fast\" 9000 0 -2 0 on 4000 -5 1e9 add\n\
+                    category \"Odd\" NaN NaN NaN NaN off NaN NaN NaN wat\n\
                     line 0 1 0.01 \"North\"\n\
                     svg\n<svg/>";
         let read = Config::read(text).expect("reads");
@@ -721,11 +848,16 @@ mod tests {
         assert_eq!(services.categories()[0].brake, MIN_RATE);
         assert_eq!(services.categories()[0].headway, crate::service::MIN_HEADWAY);
         assert_eq!(services.categories()[0].dwell, crate::service::MAX_DWELL);
+        assert_eq!(services.tariff(0).base, 0.0, "a negative fare is a free one");
+        assert_eq!(services.tariff(0).per_km, crate::service::MAX_FARE_PER_KM);
+        assert!(services.tariff(0).added, "the word it did understand");
+        assert!(!services.tariff(1).added, "and anything else is the floor rule");
         assert_eq!(services.walk(), 0.0);
         assert!(!services.allows(1));
         // A NaN leaves the value that was there rather than poisoning a time.
         assert!(services.categories()[1].top_speed.is_finite());
         assert!(services.categories()[1].dwell.is_finite());
+        assert!(services.tariff(1).base.is_finite() && services.tariff(1).per_km.is_finite());
         assert_eq!(services.headway_of(LineId(0)), crate::service::MIN_HEADWAY);
         // The profile keeps the points that were numbers and drops the rest.
         assert_eq!(read.scale.points(), &[(0.0, 0.0), (10.0, 4.0), (30.0, 9.0)]);
@@ -747,9 +879,12 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         for c in services.categories() {
             assert_eq!(c.dwell, DEFAULT_DWELL, "{}", c.name);
+            assert_eq!(c.fare.base, DEFAULT_BASE_FARE, "{}", c.name);
+            assert_eq!(c.fare.per_km, DEFAULT_FARE_PER_KM, "{}", c.name);
+            assert!(!c.fare.added, "{}", c.name);
         }
         // And writing it back now says so out loud.
-        assert!(read.write().contains("category \"Metro\" 80 1 1.2 5 on 30"));
+        assert!(read.write().contains("category \"Metro\" 80 1 1.2 5 on 30 2 0.2 min"));
     }
 
     #[test]
@@ -791,7 +926,7 @@ mod tests {
     fn a_file_written_on_windows_reads_the_same() {
         let net = net();
         let (scale, services) = fiddled(&net);
-        let written = Config::of("m.svg", MAP, &scale, Some(50.0), None, &services, &net).write();
+        let written = Config::of("m.svg", MAP, &scale, &Look { axis: Some(50.0), ..Look::default() }, &services, &net).write();
         let crlf = written.replace('\n', "\r\n");
         let read = Config::read(&crlf).expect("reads");
         assert_eq!(read.axis, Some(50.0));

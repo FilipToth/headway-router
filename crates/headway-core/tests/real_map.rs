@@ -391,6 +391,10 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
         // A different stand in each, so one carried onto the wrong category
         // could not pass either.
         services.set_dwell(at, 15.0 + 10.0 * at as f64);
+        // And a different tariff in each, including the rule it is priced by.
+        services.set_base_fare(at, 1.5 + at as f64);
+        services.set_fare_per_km(at, 0.1 + 0.05 * at as f64);
+        services.set_base_added(at, at % 2 == 0);
     }
     services.rename(0, "Underground");
     services.set_allowed(services.categories().len() - 1, false);
@@ -398,10 +402,17 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
     let busy = net.lines[2].id;
     services.set_own_headway(busy, Some(1.5));
 
-    // Placed on Earth, turned, so the geographic view comes back too.
+    // Placed on Earth, turned, and drawn over a basemap that is not the
+    // default, so the whole geographic view comes back too.
     let anchor = headway_core::Anchor::new(-26.2041, 28.0473, 19.5);
+    let look = headway_core::config::Look {
+        axis: Some(150.0),
+        anchor,
+        basemap: "dark".to_string(),
+        tiles: String::new(),
+    };
     let written =
-        Config::of("muvit-amandleng.svg", &svg, &scale, Some(150.0), anchor, &services, &net)
+        Config::of("muvit-amandleng.svg", &svg, &scale, &look, &services, &net)
             .write();
     let read = Config::read(&written).expect("our own file reads");
     assert_eq!(read.svg, svg, "half a megabyte of map, byte for byte");
@@ -428,7 +439,7 @@ fn a_real_map_and_its_settings_survive_a_saved_file() {
     assert_eq!(before.legs, after.legs);
 
     // Saving what was loaded gives the same file back, so no save drifts.
-    let twice = Config::of(&read.name, &read.svg, &read.scale, read.axis, read.anchor, &back, &again).write();
+    let twice = Config::of(&read.name, &read.svg, &read.scale, &read.look(), &back, &again).write();
     assert_eq!(written, twice);
 }
 
@@ -826,4 +837,142 @@ fn every_section_of_a_real_map_can_be_labelled_without_planning_a_journey() {
     by_length.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("no NaN lengths"));
     let (shortest, longest) = (by_length[0], by_length[by_length.len() - 1]);
     assert!(shortest.0 > 0.0 && longest.0 > shortest.0 * 2.0, "{shortest:?} {longest:?}");
+}
+
+#[test]
+fn a_dear_kind_of_service_is_what_a_real_cheapest_route_goes_round() {
+    // The whole point of per-category fares, on a real map: give the commuter
+    // rail a minimum fare nobody would pay for a short hop and the cheapest
+    // way across the city stops using it.
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+    let mut services = Services::for_network(&net);
+    let rail = (0..services.categories().len())
+        .find(|at| services.categories()[*at].name.contains("ommuter"))
+        .expect("the real map draws a commuter railway");
+
+    let plain = Timing::new(&net, &scale, &services);
+    let (from, to) = (
+        net.station_named("Forward Commission").expect("on the map"),
+        net.station_named("Southpark").expect("on the map"),
+    );
+    let quick = fastest(&plain, from, to).expect("a route");
+    assert!(
+        quick.legs.iter().any(|leg| plain.kind(leg.line) == rail),
+        "this pair is chosen because the quickest way rides the railway",
+    );
+
+    services.set_base_fare(rail, 25.0);
+    let dear = Timing::new(&net, &scale, &services);
+    // What the railway costs has not changed what it does: the quickest way is
+    // still the quickest, and now the dearest.
+    let still = fastest(&dear, from, to).expect("a route");
+    assert_eq!(still.legs, quick.legs, "a fare is not a speed");
+    let thrifty = headway_core::cheapest(&dear, from, to).expect("a route");
+    assert!(
+        !thrifty.legs.iter().any(|leg| dear.kind(leg.line) == rail),
+        "the cheapest way should have left the railway alone",
+    );
+    assert!(
+        dear.fare(&thrifty) < dear.fare(&still) / 2.0,
+        "{} against {}",
+        dear.fare(&thrifty),
+        dear.fare(&still),
+    );
+
+    // And it is offered, under the reason it is there.
+    let picks = options(&dear, from, to).expect("options");
+    assert!(
+        picks.iter().any(|pick| pick.merit == headway_core::Merit::Cheapest),
+        "offered: {:?}",
+        picks.iter().map(|p| p.merit.label(&net)).collect::<Vec<_>>(),
+    );
+    // Every option is priced by the model that chose it, and the cheapest of
+    // them is the cheapest on offer.
+    let best = picks
+        .iter()
+        .map(|pick| dear.fare(&pick.journey))
+        .fold(f64::INFINITY, f64::min);
+    assert!((dear.fare(&thrifty) - best).abs() < 1e-9);
+}
+
+#[test]
+fn a_real_fare_is_charged_once_per_kind_of_service_however_far_you_go() {
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+    let services = Services::for_network(&net);
+    let timing = Timing::new(&net, &scale, &services);
+
+    let mut checked = 0;
+    let named: Vec<_> = net.stations.iter().filter(|s| s.is_searchable()).collect();
+    for pair in named.chunks(2).filter(|c| c.len() == 2) {
+        let Ok(journey) = fastest(&timing, pair[0].id, pair[1].id) else {
+            continue;
+        };
+        let charged = timing.fares(&journey);
+        // One charge per kind of service ridden, never one per leg.
+        let kinds: std::collections::BTreeSet<usize> =
+            journey.legs.iter().map(|leg| timing.kind(leg.line)).collect();
+        assert_eq!(charged.len(), kinds.len(), "{:?} for {:?}", charged, kinds);
+        // And each charge is that category's own rule over that category's own
+        // distance, which is what no row of an itinerary could show.
+        for (kind, money) in &charged {
+            let km: f64 = journey
+                .legs
+                .iter()
+                .filter(|leg| timing.kind(leg.line) == *kind)
+                .flat_map(|leg| &leg.edges)
+                .map(|id| timing.km(*id))
+                .sum();
+            assert!((money - timing.tariff(*kind).fare(km)).abs() < 1e-9);
+        }
+        let total: f64 = charged.iter().map(|(_, money)| money).sum();
+        assert!((timing.fare(&journey) - total).abs() < 1e-9);
+        assert!(total > 0.0, "every journey on this map costs something");
+        checked += 1;
+    }
+    assert!(checked > 100, "only {checked} journeys priced");
+}
+
+#[test]
+fn two_stops_on_a_dear_real_railway_are_offered_a_cheaper_way_round() {
+    // The case a plain multiple got wrong, on the map it was found on: Science
+    // Centre to Abeokuta is one two-minute hop on Commuter A, and the metro
+    // way round takes nearly nine. No multiple of two minutes reaches nine, so
+    // a twenty-five pound fare used to be the only thing offered.
+    let net = map_or_skip!();
+    let scale = Scale::for_network(&net);
+    let mut services = Services::for_network(&net);
+    let rail = (0..services.categories().len())
+        .find(|at| services.categories()[*at].name.contains("ommuter"))
+        .expect("the real map draws a commuter railway");
+    services.set_base_fare(rail, 25.0);
+    let timing = Timing::new(&net, &scale, &services);
+
+    let from = net.station_named("Science Centre").expect("on the map");
+    let to = net.station_named("Abeokuta").expect("on the map");
+    let quick = fastest(&timing, from, to).expect("a route");
+    assert_eq!(quick.transfers(), 0, "one ride, no changes");
+    assert!(quick.legs.iter().all(|leg| timing.kind(leg.line) == rail), "and it is the railway");
+
+    let picks = options(&timing, from, to).expect("options");
+    let thrifty = picks
+        .iter()
+        .find(|pick| pick.merit == headway_core::Merit::Cheapest)
+        .expect("a cheaper way should be offered");
+    assert!(
+        timing.fare(&thrifty.journey) < timing.fare(&quick) / 5.0,
+        "{} against {}",
+        timing.fare(&thrifty.journey),
+        timing.fare(&quick),
+    );
+    // Slower, and past any multiple of a two minute ride, which is the whole
+    // reason this has to be judged on the clock and not on a ratio.
+    assert!(thrifty.journey.seconds > quick.seconds);
+    assert!(
+        thrifty.journey.seconds > quick.seconds * headway_core::route::THRIFT,
+        "{} s against {} s",
+        thrifty.journey.seconds,
+        quick.seconds,
+    );
 }

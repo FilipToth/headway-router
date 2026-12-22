@@ -60,8 +60,68 @@ pub const MAX_HEADWAY: f64 = 120.0;
 pub const DEFAULT_DWELL: f64 = 30.0;
 pub const MIN_DWELL: f64 = 0.0;
 pub const MAX_DWELL: f64 = 300.0;
+/// What a journey costs, in whatever unit the map's author keeps fares in.
+/// Nothing here is in pounds or yuan: a fantasy city has its own money, and a
+/// ratio between two fares means the same thing in any of them.
+pub const DEFAULT_BASE_FARE: f64 = 2.0;
+pub const DEFAULT_FARE_PER_KM: f64 = 0.2;
+/// Ceilings, so that a typo cannot price a hop at a million. Generous: a
+/// system with a 500-unit flag fall is somebody's point about a city.
+pub const MAX_BASE_FARE: f64 = 1_000.0;
+pub const MAX_FARE_PER_KM: f64 = 100.0;
 /// Longest category name kept. Names are display text, not identifiers.
 pub const MAX_NAME: usize = 40;
+
+/// What one kind of service charges.
+///
+/// Three numbers and the arithmetic they imply, kept together and apart from
+/// the rest of a [`Category`] because this is the one part of a service that
+/// has nothing to do with how it moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tariff {
+    /// Charged once per journey for using this kind of service at all, however
+    /// far. Once per *category*, not once per boarding: changing from one
+    /// metro to another is not a second fare, and a system that charged one
+    /// would be a system nobody changed trains on.
+    pub base: f64,
+    /// Charged for each kilometre ridden on it.
+    pub per_km: f64,
+    /// Whether [`Self::base`] is added to the distance fare or is a floor
+    /// under it. See [`Self::fare`].
+    pub added: bool,
+}
+
+impl Tariff {
+    /// What riding `km` of this kind of service costs.
+    ///
+    /// The only place this arithmetic lives, so a readout in the settings
+    /// panel and the price on a journey cannot drift apart.
+    ///
+    /// Two rules, because both are real and they do different things to a
+    /// map. **Added** is a boarding charge and then a rate: every kilometre
+    /// costs the same, and a short hop is cheap. **Not added** makes the base
+    /// a *minimum* fare, which is the one worth reaching for when the point is
+    /// to make a kind of service unattractive for short journeys: a commuter
+    /// line with a high minimum fare is still sensible for the long haul it
+    /// was built for and a poor idea for three stops, which is exactly how
+    /// such a line is usually priced.
+    pub fn fare(&self, km: f64) -> f64 {
+        let run = self.per_km * km.max(0.0);
+        match self.added {
+            true => self.base + run,
+            false => self.base.max(run),
+        }
+    }
+
+    /// How far you can ride before the distance fare passes the base. `None`
+    /// when it never does, or when the base is added rather than a floor.
+    pub fn floor_until(&self) -> Option<f64> {
+        match !self.added && self.per_km > 0.0 && self.base > 0.0 {
+            true => Some(self.base / self.per_km),
+            false => None,
+        }
+    }
+}
 
 /// One kind of service: everything the lines in it have in common.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,9 +140,16 @@ pub struct Category {
     /// closed. Paid at every stop passed through along the way, and not at the
     /// one the passenger gets off at.
     pub dwell: f64,
+    /// What it charges.
+    pub fare: Tariff,
 }
 
 impl Category {
+    /// What riding `km` of this category costs. See [`Tariff::fare`].
+    pub fn fare(&self, km: f64) -> f64 {
+        self.fare.fare(km)
+    }
+
     /// Top speed in metres per second, which is what the arithmetic wants.
     pub fn top_ms(&self) -> f64 {
         self.top_speed / 3.6
@@ -297,6 +364,35 @@ impl Services {
         }
     }
 
+    pub fn set_base_fare(&mut self, category: usize, fare: f64) {
+        if let Some(c) = self.categories.get_mut(category) {
+            c.fare.base = sane(fare, 0.0, MAX_BASE_FARE, c.fare.base);
+        }
+    }
+
+    pub fn set_fare_per_km(&mut self, category: usize, fare: f64) {
+        if let Some(c) = self.categories.get_mut(category) {
+            c.fare.per_km = sane(fare, 0.0, MAX_FARE_PER_KM, c.fare.per_km);
+        }
+    }
+
+    /// Whether the base fare is added to the distance fare, or is a floor
+    /// under it.
+    pub fn set_base_added(&mut self, category: usize, added: bool) {
+        if let Some(c) = self.categories.get_mut(category) {
+            c.fare.added = added;
+        }
+    }
+
+    /// What a category charges. A category that is not there charges nothing,
+    /// so a stale index cannot invent a fare.
+    pub fn tariff(&self, category: usize) -> Tariff {
+        self.categories
+            .get(category)
+            .map(|c| c.fare)
+            .unwrap_or(Tariff { base: 0.0, per_km: 0.0, added: false })
+    }
+
     /// Whether the planner may ride the lines in a category.
     ///
     /// A category that is not there reads as off: there is nothing in it to
@@ -394,7 +490,17 @@ fn from_mode(name: &str, mode: Mode) -> Category {
         Mode::Tram => (50.0, 1.2, 1.5, 8.0, 20.0),
         Mode::CommuterRail => (140.0, 0.7, 0.9, 20.0, 45.0),
     };
-    Category { name: trimmed(name), top_speed, accel, brake, headway, dwell }
+    // Fares start as a minimum rather than a surcharge, because that is the
+    // shape of most real tariffs and because it is the one that says something
+    // about a city: a tram you can ride three stops for the price of a coffee,
+    // a commuter line that is poor value until you are going somewhere.
+    let (base, per_km) = match mode {
+        Mode::Metro => (DEFAULT_BASE_FARE, DEFAULT_FARE_PER_KM),
+        Mode::Tram => (1.5, 0.15),
+        Mode::CommuterRail => (3.5, 0.3),
+    };
+    let fare = Tariff { base, per_km, added: false };
+    Category { name: trimmed(name), top_speed, accel, brake, headway, dwell, fare }
 }
 
 #[cfg(test)]
@@ -409,7 +515,8 @@ mod tests {
     /// about the rest of it.
     fn stock(top_speed: f64, accel: f64, brake: f64) -> Category {
         let name = "Metro".into();
-        Category { name, top_speed, accel, brake, headway: 5.0, dwell: DEFAULT_DWELL }
+        let fare = Tariff { base: DEFAULT_BASE_FARE, per_km: DEFAULT_FARE_PER_KM, added: false };
+        Category { name, top_speed, accel, brake, headway: 5.0, dwell: DEFAULT_DWELL, fare }
     }
 
     #[test]
@@ -579,6 +686,99 @@ mod tests {
         assert!(rail.dwell > metro.dwell, "{} s against {} s", rail.dwell, metro.dwell);
         for c in [&metro, &tram, &rail] {
             assert!((MIN_DWELL..=MAX_DWELL).contains(&c.dwell), "{} s", c.dwell);
+        }
+    }
+
+    #[test]
+    fn a_base_fare_is_either_a_surcharge_or_a_floor() {
+        // The two rules differ most where it matters: on a short hop. Added,
+        // the base is paid on top of a small distance fare; as a floor, it is
+        // the whole fare until the distance catches up with it.
+        let surcharge = Tariff { base: 2.0, per_km: 0.25, added: true };
+        let floor = Tariff { base: 2.0, per_km: 0.25, added: false };
+
+        assert_eq!(surcharge.fare(0.0), 2.0, "a boarding charge is paid for boarding");
+        assert_eq!(floor.fare(0.0), 2.0, "and a minimum fare is the minimum");
+        assert_eq!(surcharge.fare(4.0), 3.0, "2 and a quarter each of four km");
+        assert_eq!(floor.fare(4.0), 2.0, "one km short of the floor giving way");
+        assert_eq!(floor.fare(8.0), 2.0, "exactly at it");
+        assert_eq!(floor.fare(20.0), 5.0, "and past it the distance decides");
+        assert_eq!(surcharge.fare(20.0), 7.0);
+        // Where the floor gives way is worth knowing, since it is the one
+        // figure that says what a tariff is really doing to a map.
+        assert_eq!(floor.floor_until(), Some(8.0));
+        assert_eq!(surcharge.floor_until(), None, "a surcharge has no floor");
+        assert_eq!(Tariff { base: 2.0, per_km: 0.0, added: false }.floor_until(), None);
+
+        // Both only ever grow with the distance, which is what lets a search
+        // minimise them at all.
+        let mut was = (0.0, 0.0);
+        let mut km = 0.0;
+        while km < 60.0 {
+            let now = (surcharge.fare(km), floor.fare(km));
+            assert!(now.0 >= was.0 && now.1 >= was.1, "at {km} km: {now:?} after {was:?}");
+            was = now;
+            km += 0.1;
+        }
+        // And neither pays for a distance nobody rode.
+        assert_eq!(floor.fare(-5.0), 2.0);
+    }
+
+    #[test]
+    fn a_fare_is_a_categorys_and_is_clamped_like_everything_else() {
+        let mut s = services();
+        assert_eq!(s.tariff(0).base, DEFAULT_BASE_FARE);
+        assert_eq!(s.tariff(0).per_km, DEFAULT_FARE_PER_KM);
+        assert!(!s.tariff(0).added, "a floor by default, not a surcharge");
+
+        s.set_base_fare(0, 8.0);
+        s.set_fare_per_km(0, 0.45);
+        s.set_base_added(0, true);
+        assert_eq!(s.categories()[0].fare(10.0), 8.0 + 4.5);
+
+        s.set_base_fare(0, -3.0);
+        assert_eq!(s.tariff(0).base, 0.0, "a free service is a real thing");
+        s.set_base_fare(0, 1e9);
+        assert_eq!(s.tariff(0).base, MAX_BASE_FARE);
+        s.set_fare_per_km(0, -1.0);
+        assert_eq!(s.tariff(0).per_km, 0.0);
+        s.set_fare_per_km(0, 1e9);
+        assert_eq!(s.tariff(0).per_km, MAX_FARE_PER_KM);
+        // A field mid-edit leaves what was there.
+        s.set_base_fare(0, 4.0);
+        s.set_base_fare(0, f64::NAN);
+        assert_eq!(s.tariff(0).base, 4.0);
+
+        // A category that is not there charges nothing rather than panicking.
+        let gone = s.tariff(97);
+        assert_eq!((gone.base, gone.per_km), (0.0, 0.0));
+        s.set_base_fare(97, 5.0);
+        assert_eq!(s.categories().len(), 1);
+    }
+
+    #[test]
+    fn a_new_category_charges_what_the_default_charges() {
+        let mut s = services();
+        s.set_base_fare(0, 6.0);
+        s.set_fare_per_km(0, 0.9);
+        s.set_base_added(0, true);
+        let next = s.add("Express");
+        assert_eq!(s.tariff(next), s.tariff(0), "copied like every other number");
+    }
+
+    #[test]
+    fn each_kind_of_service_starts_from_what_that_kind_usually_charges() {
+        let tram = from_mode("Tram", Mode::Tram);
+        let metro = from_mode("Metro", Mode::Metro);
+        let rail = from_mode("Commuter rail", Mode::CommuterRail);
+        assert!(tram.fare.base < metro.fare.base, "a tram is the cheap way in");
+        assert!(rail.fare.base > metro.fare.base, "and the train is not");
+        // Over a long ride the order is the same, which is the point of
+        // pricing by the kilometre as well as by the boarding.
+        assert!(rail.fare(30.0) > metro.fare(30.0));
+        for c in [&tram, &metro, &rail] {
+            assert!(!c.fare.added, "a floor to begin with");
+            assert!(c.fare.base <= MAX_BASE_FARE && c.fare.per_km <= MAX_FARE_PER_KM);
         }
     }
 

@@ -38,6 +38,15 @@
 //! do not, it is the kind of thing a departure board answers and this model
 //! cannot.
 //!
+//! Money is here for the same reason the seconds are: it is a cost of riding
+//! this map, it comes from the same three parts (the drawn track, the profile
+//! that measures it, the category the line is in), and the planner has to be
+//! able to minimise it. A fare is not a sum of edge costs, though, and
+//! [`Self::fare`] is where that is dealt with: a base fare is charged once per
+//! *category* a journey uses, however many times you board it, so two metro
+//! legs either side of a change are one metro fare. [`crate::route::cheapest`]
+//! explains what that does to a search.
+//!
 //! The per-edge times are worked out once, when a `Timing` is built, because
 //! a scale is dragged live and a search that re-measured every segment through
 //! the warp on every relaxation would do it thousands of times a frame.
@@ -47,7 +56,7 @@ use crate::route::{Journey, Leg};
 use crate::scale::Scale;
 #[cfg(doc)]
 use crate::service::Category;
-use crate::service::Services;
+use crate::service::{Services, Tariff};
 
 /// What riding this map costs, in seconds.
 ///
@@ -66,6 +75,14 @@ pub struct Timing<'a> {
     ridable: Vec<bool>,
     /// Seconds stood at a stop along the way on each line, by line index.
     dwells: Vec<f64>,
+    /// Real kilometres of each edge, by edge index. Measured through the warp
+    /// once, here, because a fare is a distance before it is money and the
+    /// search asks for it as often as it asks for the seconds.
+    kms: Vec<f64>,
+    /// Which service category each line is in, by line index.
+    kinds: Vec<usize>,
+    /// What each category charges, by category index.
+    tariffs: Vec<Tariff>,
     /// Seconds to walk across an interchange.
     pub walk: f64,
 }
@@ -99,7 +116,10 @@ impl<'a> Timing<'a> {
             .map(|line| line.routable && services.can_ride(line.id))
             .collect();
         let dwells = net.lines.iter().map(|line| services.dwell_of(line.id)).collect();
-        Self { net, seconds, waits, ridable, dwells, walk: services.walk() }
+        let kms = net.edges.iter().map(|edge| scale.length(&edge.polyline)).collect();
+        let kinds = net.lines.iter().map(|line| services.category_of(line.id)).collect();
+        let tariffs = (0..services.categories().len()).map(|at| services.tariff(at)).collect();
+        Self { net, seconds, waits, ridable, dwells, kms, kinds, tariffs, walk: services.walk() }
     }
 
     /// The map timed with a fresh scale and fresh service categories, which is
@@ -126,6 +146,69 @@ impl<'a> Timing<'a> {
     /// service category stands for.
     pub fn dwell(&self, line: LineId) -> f64 {
         self.dwells.get(line.0).copied().unwrap_or(0.0)
+    }
+
+    /// Real kilometres of one segment, stop to stop.
+    pub fn km(&self, id: EdgeId) -> f64 {
+        self.kms.get(id.0).copied().unwrap_or(0.0)
+    }
+
+    /// Which service category a line is in.
+    pub fn kind(&self, line: LineId) -> usize {
+        self.kinds.get(line.0).copied().unwrap_or(0)
+    }
+
+    /// How many service categories the map is sorted into.
+    pub fn kinds(&self) -> usize {
+        self.tariffs.len()
+    }
+
+    /// What a category charges.
+    pub fn tariff(&self, kind: usize) -> Tariff {
+        self.tariffs
+            .get(kind)
+            .copied()
+            .unwrap_or(Tariff { base: 0.0, per_km: 0.0, added: false })
+    }
+
+    /// The distance part of riding one segment, in money. The only part of a
+    /// fare that adds up edge by edge, which is what a search can minimise;
+    /// the bases are [`Self::fare`]'s business.
+    pub fn money(&self, id: EdgeId) -> f64 {
+        // Like every other cost here, a segment that is not there costs
+        // nothing rather than panicking: these are read by views drawing from
+        // a map that may already have been replaced.
+        let Some(edge) = self.net.edges.get(id.0) else {
+            return 0.0;
+        };
+        self.tariff(self.kind(edge.line)).per_km * self.km(id)
+    }
+
+    /// What a journey costs, category by category, in the order it first rides
+    /// each one.
+    ///
+    /// A fare is charged per *category*, not per leg and not per boarding: all
+    /// the metro kilometres of a journey are one metro fare however many metro
+    /// trains it took, which is why this gathers the distance up first and
+    /// prices it afterwards. A system that charged twice for a change is one
+    /// nobody would change on, and a router that modelled one would route
+    /// around changes that cost nothing.
+    pub fn fares(&self, journey: &Journey) -> Vec<(usize, f64)> {
+        let mut ridden: Vec<(usize, f64)> = Vec::new();
+        for leg in &journey.legs {
+            let kind = self.kind(leg.line);
+            let km: f64 = leg.edges.iter().map(|id| self.km(*id)).sum();
+            match ridden.iter_mut().find(|(had, _)| *had == kind) {
+                Some((_, total)) => *total += km,
+                None => ridden.push((kind, km)),
+            }
+        }
+        ridden.into_iter().map(|(kind, km)| (kind, self.tariff(kind).fare(km))).collect()
+    }
+
+    /// What a journey costs altogether.
+    pub fn fare(&self, journey: &Journey) -> f64 {
+        self.fares(journey).iter().map(|(_, money)| money).sum()
     }
 
     /// Whether the planner may ride a line at all: its service category is
@@ -404,6 +487,88 @@ mod tests {
         assert!(!closed.anything_rides(), "with every category off there is nothing to ride");
     }
 
+
+    /// The fixture measured a kilometre to the map unit, so a fare can be
+    /// checked by arithmetic rather than by what came out last time.
+    fn per_km<'a>(net: &'a Network, services: &Services) -> Timing<'a> {
+        let straight = Scale::from_points((1.5, 3.5), vec![(40.0, 40.0)]);
+        Timing::new(net, &straight, services)
+    }
+
+    #[test]
+    fn a_base_fare_is_charged_once_per_category_however_often_you_board_it() {
+        // The whole of the fare model in one journey: Pier to Tide rides the
+        // North line, changes at Quay and rides the East line. Put both in one
+        // category and that is one fare; split them and it is two.
+        let net = net();
+        let line = |name: &str| {
+            net.lines.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("{name}")).id
+        };
+        let mut services = Services::for_network(&net);
+        services.set_base_fare(0, 2.0);
+        services.set_fare_per_km(0, 0.25);
+        services.set_base_added(0, false);
+
+        let timing = per_km(&net, &services);
+        let journey = fastest(&timing, at(&net, "Pier"), at(&net, "Tide")).expect("a route");
+        assert_eq!(journey.transfers(), 1, "a change at Quay");
+        assert_eq!(timing.fares(&journey).len(), 1, "two legs of one kind is one fare");
+
+        // 2 units down and 2 across at a km each: 4 km, under the floor.
+        let km: f64 = journey.legs.iter().flat_map(|l| &l.edges).map(|e| timing.km(*e)).sum();
+        assert!((km - 4.0).abs() < 1e-9, "{km} km");
+        assert!((timing.fare(&journey) - 2.0).abs() < 1e-9, "the floor, not the distance");
+
+        // Far enough and the distance passes the floor.
+        services.set_fare_per_km(0, 1.0);
+        let dearer = per_km(&net, &services);
+        assert!((dearer.fare(&journey) - 4.0).abs() < 1e-9);
+        // And as a surcharge the two are added instead.
+        services.set_base_added(0, true);
+        let added = per_km(&net, &services);
+        assert!((added.fare(&journey) - 6.0).abs() < 1e-9);
+
+        // Split the two lines between two categories and both bases are paid,
+        // each on its own distance.
+        services.set_base_added(0, false);
+        services.set_fare_per_km(0, 0.25);
+        let apart = services.add("Overground");
+        services.assign(line("East"), apart);
+        services.set_base_fare(apart, 5.0);
+        services.set_fare_per_km(apart, 0.1);
+        let split = per_km(&net, &services);
+        let parts = split.fares(&journey);
+        assert_eq!(parts.len(), 2, "one fare per kind of service ridden");
+        assert_eq!(parts[0].0, 0, "in the order they are ridden");
+        assert_eq!(parts[1].0, apart);
+        // 2 km of each: both under their floors, so both pay the floor.
+        assert!((parts[0].1 - 2.0).abs() < 1e-9, "{:?}", parts);
+        assert!((parts[1].1 - 5.0).abs() < 1e-9, "{:?}", parts);
+        assert!((split.fare(&journey) - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_distance_part_of_a_fare_is_what_a_search_can_add_up() {
+        // `money` is the per-edge part and must be exactly the rate times the
+        // distance, because a search minimises the sum of it.
+        let net = net();
+        let mut services = Services::for_network(&net);
+        services.set_fare_per_km(0, 0.4);
+        let timing = per_km(&net, &services);
+        for edge in &net.edges {
+            let want = 0.4 * timing.km(edge.id);
+            assert!((timing.money(edge.id) - want).abs() < 1e-12, "edge {}", edge.id.0);
+        }
+        // A rate of nothing is a journey that costs its bases and no more.
+        services.set_fare_per_km(0, 0.0);
+        let flat = per_km(&net, &services);
+        let journey = fastest(&flat, at(&net, "Pier"), at(&net, "Tide")).expect("a route");
+        assert!((flat.fare(&journey) - flat.tariff(0).base).abs() < 1e-9);
+        assert_eq!(flat.money(net.edges[0].id), 0.0);
+        // And an edge that does not exist is not a fare.
+        assert_eq!(flat.money(crate::EdgeId(9_999)), 0.0);
+        assert_eq!(flat.km(crate::EdgeId(9_999)), 0.0);
+    }
     #[test]
     fn an_edge_that_does_not_exist_costs_nothing_rather_than_panicking() {
         let net = net();

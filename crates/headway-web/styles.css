@@ -332,6 +332,21 @@ body {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Time over fare, in one column, so the cards line up on both numbers and a
+   card can be compared on either by running the eye down it. */
+.choice-when {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 3.4rem;
+}
+.choice-fare {
+  color: var(--muted);
+  font-size: .68rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .choice-time {
   flex: none;
   width: 3.4rem;
@@ -521,6 +536,22 @@ body {
   font-size: .78rem;
 }
 .place:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* The basemap picker. A plain select: there are seven of them, and a row of
+   chips would wrap into the panel's whole height. */
+.pick {
+  flex: 1;
+  min-width: 0;
+  height: 1.9rem;
+  padding: 0 .35rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: .78rem;
+}
+.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* The bearing, which is dragged rather than typed most of the time. */
 .slider {
@@ -750,6 +781,75 @@ body {
 .num:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .cat-note { margin: 0; color: var(--muted); font-size: .68rem; }
+
+/* The info button: a plain round "i" beside the panel's title, and the
+   explainer it opens. */
+.head-gap { flex: 1; }
+.info {
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .7rem;
+  font-weight: 700;
+  font-style: italic;
+  line-height: 1;
+  cursor: pointer;
+}
+.info:hover { border-color: var(--accent); color: var(--accent); }
+.info:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Over everything, including the map: while this is open it is the only thing
+   being read. */
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(20, 20, 26, .38);
+}
+.sheet-card {
+  width: min(32rem, 100%);
+  max-height: min(80vh, 44rem);
+  overflow-y: auto;
+  padding: .9rem 1.05rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .28);
+  font-size: .78rem;
+  line-height: 1.5;
+}
+.sheet-head {
+  position: sticky;
+  top: -.9rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  margin: -.9rem -1.05rem .35rem;
+  padding: .55rem 1.05rem .45rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.sheet-card h3 {
+  margin: .9rem 0 .25rem;
+  font-size: .82rem;
+}
+.sheet-card p { margin: .45rem 0; }
+.sheet-card ul { margin: .45rem 0; padding-left: 1.1rem; }
+.sheet-card li { margin: .25rem 0; }
+.sheet-card em { font-style: italic; }
+.sheet-note { color: var(--muted); }
 
 .zone {
   display: flex;

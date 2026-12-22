@@ -135,13 +135,39 @@ impl Journey {
 
 /// How many journeys are worth putting side by side. Three is what fits a
 /// glance; a fourth card is read by nobody.
-pub const OPTIONS: usize = 3;
+pub const OPTIONS: usize = 4;
 /// How much slower than the quickest an option may be before it stops being
 /// another way to go.
 pub const SPREAD: f64 = 1.5;
 /// How much track two journeys may share before they are the same route with
 /// two labels on it.
 const SAME: f64 = 0.85;
+/// How much slower than the quickest a *cheaper* journey may be before it
+/// stops being worth offering: this many times as long, or this many seconds
+/// longer, whichever is the more generous.
+///
+/// Looser than [`SPREAD`], on purpose. The other options answer the same
+/// question a different way and a slow one is simply a worse answer; a cheaper
+/// one answers a different question, and somebody who would rather pay half as
+/// much and take longer is the person this option exists for. Saving money is
+/// the one reason anybody willingly rides the slow way round.
+///
+/// A plain multiple will not do, and the reason is worth spelling out. On a
+/// short hop it leaves no room at all: two stops on an expensive railway take
+/// two minutes, nothing else in the city can cover that ground in five, and so
+/// the twenty-five pound fare is the only thing ever offered. But a quarter of
+/// an hour more to save that fare is a trade most people would take without
+/// thinking, and the shorter the ride the more lopsided the sums get. Hence the
+/// slack: it is what makes the option appear exactly where the saving is most
+/// dramatic. Over a long journey the multiple is the larger of the two anyway
+/// and this changes nothing.
+pub const THRIFT: f64 = 2.5;
+pub const THRIFT_SLACK: f64 = 20.0 * 60.0;
+/// Most service categories whose every combination is worth a search of its
+/// own. Past this, [`cheapest`] tries the whole map, each category left out in
+/// turn, and each on its own — which is where the cheap answers are, without
+/// the exhaustive cost of a map somebody has sorted into ten kinds of train.
+const KINDS_TRIED: usize = 5;
 
 /// What makes a journey worth offering alongside the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +176,8 @@ pub enum Merit {
     Fastest,
     /// Nothing gets there with fewer changes, and it is not the quickest.
     FewestChanges,
+    /// Nothing costs less, and it is neither the quickest nor the plainest.
+    Cheapest,
     /// It goes a different way, over this line.
     Via(LineId),
 }
@@ -161,6 +189,7 @@ impl Merit {
         match self {
             Self::Fastest => "Fastest".to_string(),
             Self::FewestChanges => "Fewest changes".to_string(),
+            Self::Cheapest => "Cheapest".to_string(),
             Self::Via(line) => format!("via {}", net.line(*line).name),
         }
     }
@@ -210,6 +239,84 @@ pub fn fastest(timing: &Timing, from: StationId, to: StationId) -> Result<Journe
     search(timing, from, to, Aim::Time, &[]).ok_or(RouteError::Unreachable)
 }
 
+/// The cheapest journey between two stations, and the one search here that
+/// cannot simply be handed to Dijkstra.
+///
+/// A fare is not a sum of edge costs. A base fare is paid once per category
+/// however far you ride on it, so what a kilometre adds depends on where you
+/// have already been; and when the base is a floor rather than a surcharge,
+/// what a kilometre adds also depends on how many you have already done. No
+/// edge weight expresses either.
+///
+/// What *is* additive is the per-kilometre part, so that is what the search
+/// minimises ([`Aim::Money`]), and the bases are settled afterwards, once per
+/// category the journey turns out to use. Doing that over every subset of the
+/// categories makes it **exact when the base is a surcharge**: take the truly
+/// cheapest journey, and look at the run over exactly the categories it uses.
+/// That run cannot come back with a bigger per-kilometre bill than the journey
+/// it is competing with, and whatever it comes back with rides a subset of
+/// those categories, so it cannot pay more bases either. Its fare is therefore
+/// no worse, which for an optimum means equal.
+///
+/// With the base as a floor that argument does not close — two categories can
+/// trade kilometres against each other under their floors — so the enumeration
+/// is a best-of-candidates there rather than a proof. Which is why every
+/// candidate is priced by [`Timing::fare`], the same function that prices what
+/// is finally shown, and compared on that rather than on what the search was
+/// minimising. The number on the card is never a guess, even when the choice
+/// of card is.
+pub fn cheapest(timing: &Timing, from: StationId, to: StationId) -> Result<Journey, RouteError> {
+    if from == to {
+        return Err(RouteError::SameStation);
+    }
+    if !timing.anything_rides() {
+        return Err(RouteError::NothingAllowed);
+    }
+    let mut best: Option<(Order, Order, Journey)> = None;
+    for leave_out in combinations(timing.kinds()) {
+        let blocked: Vec<LineId> = timing
+            .net()
+            .lines
+            .iter()
+            .filter(|line| leave_out.contains(&timing.kind(line.id)))
+            .map(|line| line.id)
+            .collect();
+        let Some(found) = search(timing, from, to, Aim::Money, &blocked) else {
+            continue;
+        };
+        let (fare, seconds) = (Order(timing.fare(&found)), Order(found.seconds));
+        // Cheapest, and the quicker of two that cost the same: a fare is not a
+        // reason to sit on a train longer than you have to.
+        if best.as_ref().is_none_or(|(had, slower, _)| (fare, seconds) < (*had, *slower)) {
+            best = Some((fare, seconds, found));
+        }
+    }
+    best.map(|(_, _, journey)| journey).ok_or(RouteError::Unreachable)
+}
+
+/// Which categories to leave out, one search at a time.
+///
+/// Every subset while there are few enough to enumerate, and past that the
+/// three shapes that actually produce cheap answers: the whole map, each kind
+/// of service left out on its own, and each kind on its own.
+fn combinations(kinds: usize) -> Vec<Vec<usize>> {
+    if kinds == 0 {
+        return vec![Vec::new()];
+    }
+    if kinds <= KINDS_TRIED {
+        // Every subset but "leave them all out", which rides nothing.
+        return (0..(1u32 << kinds) - 1)
+            .map(|mask| (0..kinds).filter(|k| mask & (1 << k) != 0).collect())
+            .collect();
+    }
+    let mut out = vec![Vec::new()];
+    for one in 0..kinds {
+        out.push(vec![one]);
+        out.push((0..kinds).filter(|k| *k != one).collect());
+    }
+    out
+}
+
 /// Several ways to make the same journey, quickest first.
 ///
 /// One answer is rarely the whole answer. The quickest way may change twice
@@ -232,6 +339,7 @@ pub fn fastest(timing: &Timing, from: StationId, to: StationId) -> Result<Journe
 /// than a short list.
 pub fn options(timing: &Timing, from: StationId, to: StationId) -> Result<Vec<Choice>, RouteError> {
     let quickest = fastest(timing, from, to)?;
+    let quickest_seconds = quickest.seconds;
     let ceiling = quickest.seconds * SPREAD;
     let changes = quickest.transfers();
     let mut kept = vec![Choice { journey: quickest, merit: Merit::Fastest }];
@@ -243,6 +351,28 @@ pub fn options(timing: &Timing, from: StationId, to: StationId) -> Result<Vec<Ch
         if let Some(plain) = search(timing, from, to, Aim::Changes, &[]) {
             if plain.transfers() < changes && plain.seconds <= ceiling {
                 consider(&mut kept, Choice { journey: plain, merit: Merit::FewestChanges });
+            }
+        }
+    }
+
+    // Cheapest is a third question, and the only one that can be worth a
+    // detour: it is offered when it actually saves money, and allowed to be
+    // slower than the others would be.
+    if let Ok(thrifty) = cheapest(timing, from, to) {
+        let saving = timing.fare(&kept[0].journey) - timing.fare(&thrifty);
+        let patience = (quickest_seconds * THRIFT).max(quickest_seconds + THRIFT_SLACK);
+        if saving > 1e-9 && thrifty.seconds <= patience {
+            // It is often the same route as the one with fewest changes — the
+            // plain way up one line is frequently the thrifty way too. When it
+            // is, the card takes the cheaper label rather than being dropped
+            // as a duplicate: how many changes a journey has is written on the
+            // card anyway, and what it saves is not obvious from anything else
+            // on it. The quickest keeps its own label regardless, because that
+            // is the one everybody looks for first.
+            match kept.iter().position(|had| shared(&had.journey, &thrifty) > SAME) {
+                Some(0) => {}
+                Some(at) => kept[at] = Choice { journey: thrifty, merit: Merit::Cheapest },
+                None => kept.push(Choice { journey: thrifty, merit: Merit::Cheapest }),
             }
         }
     }
@@ -330,6 +460,9 @@ enum Aim {
     Time,
     /// Changes first, seconds to settle the ties.
     Changes,
+    /// The distance part of the fare first, seconds to settle the ties. Only
+    /// part of a fare; see [`cheapest`] for what settles the rest.
+    Money,
 }
 
 /// A running cost. Both of the things anyone minimises are carried the whole
@@ -339,6 +472,10 @@ enum Aim {
 struct Tally {
     changes: usize,
     seconds: f64,
+    /// The per-kilometre part of the fare. The bases are not here because they
+    /// are not a running total: one is paid the first time a journey touches a
+    /// category and never again.
+    money: f64,
 }
 
 impl Tally {
@@ -347,10 +484,11 @@ impl Tally {
     /// Both parts only ever grow along a journey, and the pair is ordered
     /// lexicographically, so Dijkstra is as correct about "fewest changes,
     /// then quickest" as it is about plain seconds.
-    fn key(self, aim: Aim) -> (usize, Order) {
+    fn key(self, aim: Aim) -> (Order, Order) {
         match aim {
-            Aim::Time => (0, Order(self.seconds)),
-            Aim::Changes => (self.changes, Order(self.seconds)),
+            Aim::Time => (Order(self.seconds), Order(0.0)),
+            Aim::Changes => (Order(self.changes as f64), Order(self.seconds)),
+            Aim::Money => (Order(self.money), Order(self.seconds)),
         }
     }
 }
@@ -378,14 +516,18 @@ fn search(
     type State = (StationId, LineId);
     let mut best: BTreeMap<State, Tally> = BTreeMap::new();
     let mut came: BTreeMap<State, (StationId, Option<LineId>, EdgeId)> = BTreeMap::new();
-    let mut queue: BinaryHeap<Reverse<((usize, Order), State)>> = BinaryHeap::new();
+    let mut queue: BinaryHeap<Reverse<((Order, Order), State)>> = BinaryHeap::new();
 
     for (next, edge) in net.neighbours(from) {
         if !open(edge.line) {
             continue;
         }
         let state = (next, edge.line);
-        let tally = Tally { changes: 0, seconds: timing.step(edge.id, None) };
+        let tally = Tally {
+            changes: 0,
+            seconds: timing.step(edge.id, None),
+            money: timing.money(edge.id),
+        };
         if best.get(&state).is_none_or(|had| tally.key(aim) < had.key(aim)) {
             best.insert(state, tally);
             came.insert(state, (from, None, edge.id));
@@ -414,6 +556,7 @@ fn search(
             let total = Tally {
                 changes: here.changes + usize::from(edge.line != aboard),
                 seconds: here.seconds + timing.step(edge.id, Some(aboard)),
+                money: here.money + timing.money(edge.id),
             };
             if best.get(&onward).is_none_or(|had| total.key(aim) < had.key(aim)) {
                 best.insert(onward, total);
@@ -478,6 +621,7 @@ impl PartialOrd for Order {
 mod tests {
     use super::*;
     use crate::parse;
+    use crate::service::{MAX_HEADWAY, MIN_RATE, MIN_SPEED};
     use crate::timing::Timing;
 
     /// Two lines crossing at Quay, plus a long way round that the planner
@@ -625,6 +769,277 @@ mod tests {
             }
         }
         out
+    }
+
+
+    /// A journey built from a run of segments, grouped into legs the way the
+    /// search groups them.
+    fn journey_of(timing: &Timing, from: StationId, ridden: &[EdgeId]) -> Journey {
+        let net = timing.net();
+        let mut legs: Vec<Leg> = Vec::new();
+        let mut at = from;
+        for id in ridden {
+            let edge = net.edge(*id);
+            let next = edge.other(at);
+            match legs.last_mut() {
+                Some(leg) if leg.line == edge.line => {
+                    leg.stops.push(next);
+                    leg.edges.push(*id);
+                }
+                _ => legs.push(Leg { line: edge.line, stops: vec![at, next], edges: vec![*id] }),
+            }
+            at = next;
+        }
+        let mut journey = Journey { legs, seconds: 0.0 };
+        journey.seconds = timing.journey(&journey);
+        journey
+    }
+
+    /// Every journey between two stations that does not call at a station
+    /// twice. The whole truth on a map small enough to have one, for checking
+    /// a search against something other than its own output.
+    fn every_journey(timing: &Timing, from: StationId, to: StationId) -> Vec<Journey> {
+        fn walk(
+            timing: &Timing,
+            from: StationId,
+            at: StationId,
+            to: StationId,
+            seen: &mut Vec<StationId>,
+            ridden: &mut Vec<EdgeId>,
+            out: &mut Vec<Journey>,
+        ) {
+            for (next, edge) in timing.net().neighbours(at) {
+                if !timing.rides(edge.line) || seen.contains(&next) {
+                    continue;
+                }
+                ridden.push(edge.id);
+                seen.push(next);
+                match next == to {
+                    true => out.push(journey_of(timing, from, ridden)),
+                    false => walk(timing, from, next, to, seen, ridden, out),
+                }
+                seen.pop();
+                ridden.pop();
+            }
+        }
+        let mut out = Vec::new();
+        walk(timing, from, from, to, &mut vec![from], &mut Vec::new(), &mut out);
+        out
+    }
+
+    #[test]
+    fn the_cheapest_journey_really_is_the_cheapest_there_is() {
+        // Checked against every journey the map holds, under tariffs that pull
+        // the answer both ways: a dear detour, a dear direct line, floors and
+        // surcharges, and a free ride.
+        let net = choices();
+        let line = |name: &str| {
+            net.lines.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("{name}")).id
+        };
+        // Both halves of the fixture: each is a direct run up the middle and
+        // one way round, which is the whole truth for that pair.
+        let pairs = [("Pier", "Union", "Blue"), ("Dock", "Wharf", "Teal")];
+
+        for (base_a, km_a, base_b, km_b, added) in [
+            (2.0, 0.2, 2.0, 0.2, false),
+            (2.0, 0.2, 9.0, 0.1, false),
+            (9.0, 0.1, 2.0, 0.2, false),
+            (1.0, 0.5, 4.0, 0.05, true),
+            (0.0, 0.0, 3.0, 0.4, false),
+            (6.0, 0.0, 0.5, 0.6, true),
+            (12.0, 0.9, 12.0, 0.9, true),
+        ] {
+            for (from, to, round) in pairs {
+                let mut services = crate::Services::for_network(&net);
+                let other = services.add("Other");
+                // The way round goes in its own category; the direct lines
+                // stay in the default one.
+                services.assign(line(round), other);
+                services.set_base_fare(0, base_a);
+                services.set_fare_per_km(0, km_a);
+                services.set_base_added(0, added);
+                services.set_base_fare(other, base_b);
+                services.set_fare_per_km(other, km_b);
+                services.set_base_added(other, added);
+                let straight = crate::Scale::from_points((1.5, 5.5), vec![(40.0, 40.0)]);
+                let timing = Timing::new(&net, &straight, &services);
+                let (from, to) = (at(&net, from), at(&net, to));
+
+                let found = cheapest(&timing, from, to).expect("a route");
+                let all = every_journey(&timing, from, to);
+                assert!(all.len() >= 2, "nothing to choose between on {round}");
+                let truth = all.iter().map(|j| timing.fare(j)).fold(f64::INFINITY, f64::min);
+                assert!(
+                    (timing.fare(&found) - truth).abs() < 1e-9,
+                    "{round} at {base_a}/{km_a} against {base_b}/{km_b} (added {added}): \
+                     found {} of {truth} going",
+                    timing.fare(&found),
+                );
+                // Never dearer than the quickest, which it may well equal.
+                let quick = fastest(&timing, from, to).expect("a route");
+                assert!(timing.fare(&found) <= timing.fare(&quick) + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dear_kind_of_service_is_what_the_cheapest_route_goes_round() {
+        // The point of the whole feature: price a commuter line so that short
+        // hops on it are poor value, and the cheapest way stops using it.
+        let net = choices();
+        let line = |name: &str| {
+            net.lines.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("{name}")).id
+        };
+        let mut services = crate::Services::for_network(&net);
+        let rail = services.add("Commuter rail");
+        services.assign(line("Blue"), rail);
+        // The Blue line is the fast way round and now the dear one.
+        services.set_top_speed(rail, 160.0);
+        services.set_base_fare(rail, 20.0);
+        services.set_base_fare(0, 2.0);
+        let straight = crate::Scale::from_points((1.5, 5.5), vec![(40.0, 40.0)]);
+        let timing = Timing::new(&net, &straight, &services);
+
+        let (pier, union) = (at(&net, "Pier"), at(&net, "Union"));
+        let quick = fastest(&timing, pier, union).expect("a route");
+        let thrifty = cheapest(&timing, pier, union).expect("a route");
+        assert!(
+            quick.legs.iter().any(|l| l.line == line("Blue")),
+            "the quickest way is the dear line",
+        );
+        assert!(
+            !thrifty.legs.iter().any(|l| l.line == line("Blue")),
+            "and the cheapest way avoids it: {:?}",
+            described(&net, &thrifty),
+        );
+        assert!(timing.fare(&thrifty) < timing.fare(&quick));
+        assert!(thrifty.seconds > quick.seconds, "and pays for it in time");
+
+        // Both are offered, each under the reason it is there.
+        let picks = options(&timing, pier, union).expect("options");
+        let labels = offered(&net, &picks);
+        assert!(labels.iter().any(|l| l.starts_with("Fastest")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.starts_with("Cheapest")), "{labels:?}");
+    }
+
+    #[test]
+    fn a_short_hop_on_a_dear_line_is_still_offered_a_cheaper_way() {
+        // The bug this guards against: judging a cheaper journey by a plain
+        // multiple of the quickest leaves no room at all on a short ride. Two
+        // stops on an expensive railway take two minutes, nothing else in the
+        // city covers that ground in five, and so the fare nobody wants to pay
+        // was the only thing ever shown.
+        let net = choices();
+        let line = |name: &str| {
+            net.lines.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("{name}")).id
+        };
+        let mut services = crate::Services::for_network(&net);
+        let rail = services.add("Commuter rail");
+        services.assign(line("Blue"), rail);
+        // Fast enough that the way round is quicker than the way through, and
+        // dear enough that nobody would ride two stops on it by choice.
+        services.set_top_speed(rail, 600.0);
+        services.set_accel(rail, 4.0);
+        services.set_brake(rail, 4.0);
+        services.set_headway(rail, crate::service::MIN_HEADWAY);
+        services.set_base_fare(rail, 25.0);
+        // And the way round is a slow tram with a ten minute headway, so that
+        // the cheap answer is well past any multiple of the quick one.
+        services.set_base_fare(0, 2.0);
+        services.set_fare_per_km(0, 0.1);
+        services.set_top_speed(0, 30.0);
+        services.set_headway(0, 10.0);
+        let straight = crate::Scale::from_points((1.5, 5.5), vec![(40.0, 40.0)]);
+        let timing = Timing::new(&net, &straight, &services);
+
+        let (pier, union) = (at(&net, "Pier"), at(&net, "Union"));
+        let quick = fastest(&timing, pier, union).expect("a route");
+        let thrifty = cheapest(&timing, pier, union).expect("a route");
+        assert!(quick.legs.iter().any(|l| l.line == line("Blue")), "the quick way is the rail");
+        assert!(!thrifty.legs.iter().any(|l| l.line == line("Blue")));
+        assert!(timing.fare(&thrifty) < timing.fare(&quick) / 5.0, "a saving worth a detour");
+
+        // The part that makes this test worth having: the cheaper way is well
+        // past any multiple of the quickest, and is offered anyway.
+        assert!(
+            thrifty.seconds > quick.seconds * THRIFT,
+            "{} s against {} s, which a multiple alone would have allowed",
+            thrifty.seconds,
+            quick.seconds,
+        );
+        assert!(thrifty.seconds < quick.seconds + THRIFT_SLACK, "and inside the slack");
+        let labels = offered(&net, &options(&timing, pier, union).expect("options"));
+        assert!(labels.iter().any(|l| l.starts_with("Cheapest")), "{labels:?}");
+
+        // The slack is not a blank cheque: a detour of hours is still refused.
+        services.set_top_speed(0, MIN_SPEED);
+        services.set_accel(0, MIN_RATE);
+        services.set_headway(0, MAX_HEADWAY);
+        let crawling = Timing::new(&net, &straight, &services);
+        let creeping = cheapest(&crawling, pier, union).expect("a route");
+        let quick = fastest(&crawling, pier, union).expect("a route");
+        assert!(creeping.seconds > quick.seconds + THRIFT_SLACK, "an hour of detour");
+        let labels = offered(&net, &options(&crawling, pier, union).expect("options"));
+        assert!(!labels.iter().any(|l| l.starts_with("Cheapest")), "{labels:?}");
+    }
+
+    #[test]
+    fn a_cheapest_that_is_also_the_quickest_is_not_offered_twice() {
+        // One fare for the whole map: nothing can be cheaper than the quickest
+        // way, so there is nothing for a second card to say.
+        let net = choices();
+        let mut services = crate::Services::for_network(&net);
+        services.set_base_fare(0, 3.0);
+        services.set_fare_per_km(0, 0.0);
+        let straight = crate::Scale::from_points((1.5, 5.5), vec![(40.0, 40.0)]);
+        let timing = Timing::new(&net, &straight, &services);
+
+        let picks = options(&timing, at(&net, "Pier"), at(&net, "Union")).expect("options");
+        let labels = offered(&net, &picks);
+        assert!(
+            !labels.iter().any(|l| l.starts_with("Cheapest")),
+            "a flat fare leaves nothing to save: {labels:?}",
+        );
+        // Every option costs the same, and that is the fare of the map.
+        for pick in &picks {
+            assert!((timing.fare(&pick.journey) - 3.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_fare_is_refused_the_same_way_a_route_is() {
+        let net = choices();
+        let timing = flat(&net);
+        let pier = at(&net, "Pier");
+        assert_eq!(cheapest(&timing, pier, pier), Err(RouteError::SameStation));
+        assert_eq!(cheapest(&timing, pier, at(&net, "Dock")), Err(RouteError::Unreachable));
+
+        let mut services = crate::Services::for_network(&net);
+        for kind in 0..services.categories().len() {
+            services.set_allowed(kind, false);
+        }
+        let shut = Timing::new(&net, &crate::Scale::for_network(&net), &services);
+        assert_eq!(cheapest(&shut, pier, at(&net, "Union")), Err(RouteError::NothingAllowed));
+    }
+
+    #[test]
+    fn the_combinations_tried_cover_every_subset_until_there_are_too_many() {
+        // Below the cap every subset is tried, which is what makes the search
+        // exact for a surcharge; above it, the three shapes that find the
+        // cheap answers without the cost of a map sorted into a dozen kinds.
+        assert_eq!(combinations(0), vec![Vec::<usize>::new()]);
+        assert_eq!(combinations(1).len(), 1, "one kind: ride it or ride nothing");
+        assert_eq!(combinations(2).len(), 3);
+        assert_eq!(combinations(KINDS_TRIED).len(), (1 << KINDS_TRIED) - 1);
+        // None of them leaves everything out, which would ride nothing at all.
+        for kinds in 0..=KINDS_TRIED {
+            for tried in combinations(kinds) {
+                assert!(tried.len() < kinds || kinds == 0, "{tried:?} of {kinds}");
+            }
+        }
+        let many = combinations(KINDS_TRIED + 3);
+        assert_eq!(many.len(), 1 + 2 * (KINDS_TRIED + 3), "whole, each out, each alone");
+        assert!(many.contains(&Vec::new()), "the whole map is always tried");
     }
 
     /// Every option, as "label: Line n, transfer at X, …", which is the shape
